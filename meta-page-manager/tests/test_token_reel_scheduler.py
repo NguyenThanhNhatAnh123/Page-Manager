@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 import pytest
+import httpx
 from page_manager.errors import AppError
 from page_manager.graph import GraphError,GraphMutationUncertain
 from page_manager.inputs import ConnectionInput,ConnectionUpdate
@@ -499,3 +500,103 @@ def test_split_status_rate_limit_backs_off_and_keeps_the_same_video(fixture,code
     assert delays==[60,60]
     assert manager.store.reel_job(job['id'])['status']=='completed'
     assert [c[0] for c in mutations(graph)]==['start','upload','finish']
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('first', ['80001', '4', '503', 'timeout', 'network', 'failed'])
+def test_post_finish_transient_get_is_read_again_without_repeating_writes(fixture, split, first, caplog):
+    import logging
+    from page_manager.reel_graph import ReelGraphClient
+    from page_manager.reel_telemetry import ReelTelemetry
+
+    scheduler, manager, _, fake, row = fixture
+    scheduler.split_waits = split
+    scheduler.POLL_ATTEMPTS = 60
+    elapsed = 0
+    delays = []
+    reads = []
+    scheduler.clock = lambda: NOW + timedelta(seconds=elapsed)
+    scheduler.monotonic = lambda: elapsed
+    async def sleep(seconds):
+        nonlocal elapsed
+        assert scheduler.poll_slots.in_use == 0
+        delays.append(seconds)
+        elapsed += seconds
+    scheduler._wait = sleep
+    original = fake.reel_status
+    caplog.set_level(logging.INFO, logger='uvicorn.error')
+    fake.telemetry = ReelTelemetry(str(uuid4()), row['request_id'], 4)
+
+    def response(request):
+        assert request.method == 'GET'
+        reads.append(request.method)
+        if len(reads) == 1:
+            if first in ('80001', '4'):
+                return httpx.Response(400, json={'error': {'code': int(first)}})
+            if first == '503':
+                return httpx.Response(503, text='sensitive response')
+            if first == 'timeout':
+                raise httpx.ReadTimeout('sensitive failure')
+            if first == 'network':
+                raise httpx.ConnectError('sensitive failure')
+        phase = 'failed' if len(reads) == 1 else 'complete'
+        return httpx.Response(200, json={'id': '999', 'from': {'id': '555'}, 'published': True,
+                              'status': {'publishing_phase': {'status': phase}},
+                              'permalink_url': '/reel/999'})
+
+    async def status(token, pid, vid):
+        if not manager.store.reel_job(row['id'])['checkpoint'].get('finish_ack'):
+            return await original(token, pid, vid)
+        async with ReelGraphClient(transport=httpx.MockTransport(response)) as graph:
+            return await graph.reel_status(token, pid, vid)
+    fake.reel_status = status
+    immediate(scheduler._run(row['id']))
+    saved = manager.store.reel_job(row['id'])
+    assert saved['status'] == 'completed'
+    assert saved['request_id'] == row['request_id'] and saved['video_id'] == '999'
+    assert reads == ['GET', 'GET'] and len(delays) == 1 and delays[0] > 0
+    assert [c[0] for c in mutations(fake)] == ['start','upload','finish']
+    records = [json.loads(r.getMessage().split('reel_http ',1)[1]) for r in caplog.records
+               if r.getMessage().startswith('reel_http ')]
+    diag = [r for r in records if r['event'] == 'publication_probe']
+    expected = {'4':'rate_limited','80001':'rate_limited','503':'server_error','failed':'provider_failed'}
+    assert [r['outcome'] for r in diag] == [expected.get(first,first), 'published']
+    assert all(r['request_id'] == row['request_id'] for r in diag)
+    if first == '503':
+        assert diag[0]['http_status'] == 503
+    if first in ('4','80001'):
+        assert diag[0]['code'] == int(first)
+    assert all(secret not in str(diag) for secret in (TOKEN, 'sensitive','https://', 'Exact fixture caption'))
+
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('condition', ['persistent_failure','transient_until_timeout','wrong_owner'])
+def test_post_finish_reads_stop_at_definitive_failure_or_deadline(fixture, split, condition):
+    scheduler, manager, _, graph, row = fixture
+    scheduler.split_waits = split
+    scheduler.POLL_ATTEMPTS = 4
+    scheduler.meta_wait_seconds['publication'] = 31
+    elapsed = 0
+    reads = []
+    scheduler.clock = lambda: NOW + timedelta(seconds=elapsed)
+    scheduler.monotonic = lambda: elapsed
+    async def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+    scheduler._wait = sleep
+    original = graph.reel_status
+    async def status(*args):
+        if not manager.store.reel_job(row['id'])['checkpoint'].get('finish_ack'):
+            return await original(*args)
+        reads.append(elapsed)
+        if condition == 'transient_until_timeout':
+            raise GraphError(http_status=503)
+        return {'video_id':'999','failed':condition=='persistent_failure',
+                'owner_conflict':condition=='wrong_owner'}
+    graph.reel_status = status
+    immediate(scheduler._run(row['id']))
+    assert manager.store.reel_job(row['id'])['status']=='needs_review'
+    assert [c[0] for c in mutations(graph)]==['start','upload','finish']
+    if condition == 'transient_until_timeout':
+        assert reads[-1] == (31 if split else 20)
+    else:
+        assert len(reads) == (2 if condition=='persistent_failure' else 1)

@@ -252,22 +252,49 @@ class TokenReelScheduler:
 
     async def _probe(self,job_id,graph,token,published):
         row=self._guard(job_id,verification=published)
+        telemetry=getattr(graph,'telemetry',None) if published else None
         try:
             data=await graph.reel_status(token,row['page_id'],row['video_id'])
+        except GraphError as error:
+            if telemetry:
+                telemetry.publication_probe(self._get_outcome(error),error)
+            raise
         finally:
             self._guard(job_id,verification=published)
-        if data.get('video_id')!=row['video_id'] or data.get('failed') or data.get('owner_conflict'):
-            raise AppError('Meta chưa xử lý được video của đúng Page đã chọn. Kiểm tra trạng thái trên Page.','reel_processing_failed',409)
-        if data.get('published') and data.get('owner_matches') and data.get('published_url'):
+        outcome='pending'
+        if data.get('video_id')!=row['video_id']:
+            outcome='video_id_mismatch'
+        elif data.get('owner_conflict'):
+            outcome='owner_conflict'
+        elif data.get('failed'):
+            outcome='provider_failed'
+        elif data.get('published') and data.get('owner_matches') and data.get('published_url'):
+            outcome='published'
+        if telemetry:
+            telemetry.publication_probe(outcome)
+        if outcome in ('video_id_mismatch','owner_conflict','provider_failed'):
+            raise AppError('Meta chưa xử lý được video của đúng Page đã chọn. Kiểm tra trạng thái trên Page.','reel_'+outcome,409)
+        if outcome=='published':
             return data
         # A bound, unpublished upload may omit its owner. Final proof may not.
         if not published and data.get('upload_complete'):
             return data
         return None
 
+    @staticmethod
+    def _get_outcome(error):
+        if error.status=='rate_limited':
+            return 'rate_limited'
+        if error.reason in ('timeout','network','video_id_mismatch'):
+            return error.reason
+        if error.status=='error' and error.http_status is not None and 500<=error.http_status<=599:
+            return 'server_error'
+        return 'get_error'
+
     async def _poll(self,job_id,graph,token,*,published,manual=False):
-        if job_id in self.waiting_meta:
-            return await self._poll_until_deadline(job_id,graph,token,published,manual)
+        post_finish=published and self.store.reel_job(job_id)['checkpoint'].get('finish_ack') is True
+        if job_id in self.waiting_meta or post_finish:
+            return await self._poll_until_deadline(job_id,graph,token,published,manual,post_finish)
         for index in range(self.POLL_ATTEMPTS):
             data=await self._probe(job_id,graph,token,published)
             if data is not None:
@@ -276,11 +303,17 @@ class TokenReelScheduler:
                 await self._wait()
         return None
 
-    async def _poll_until_deadline(self,job_id,graph,token,published,manual):
+    async def _poll_until_deadline(self,job_id,graph,token,published,manual,post_finish):
         phase='publication' if published else 'processing'
         cp=self.store.reel_job(job_id)['checkpoint']
-        started=datetime.fromisoformat(cp['meta_wait_started_at']['publication_manual' if manual else phase])
-        deadline=started+timedelta(seconds=self.meta_wait_seconds[phase])
+        split=job_id in self.waiting_meta
+        if split:
+            started=datetime.fromisoformat(cp['meta_wait_started_at']['publication_manual' if manual else phase])
+            budget=self.meta_wait_seconds[phase]
+        else:
+            started=self.clock()
+            budget=self.POLL_ATTEMPTS*self.POLL_SECONDS
+        deadline=started+timedelta(seconds=budget)
         local_end=self.monotonic()+max(0,(deadline-self.clock()).total_seconds())
         def remaining():
             return min((deadline-self.clock()).total_seconds(),local_end-self.monotonic())
@@ -288,18 +321,33 @@ class TokenReelScheduler:
         delays=(5,10,15,30,60)
         elapsed=(self.clock()-started).total_seconds()
         index=sum(elapsed>=t for t in (5,15,30,60))
+        previous_failed=False
+        probes=0
         while True:
             # A queued GET becomes the final probe if the deadline passes before
             # admission. Never cancel it at the deadline and enqueue a second GET.
-            async with self.poll_slots:
-                last_probe=remaining()<=0
+            async with self.poll_slots if split else nullcontext():
+                probes+=1
+                last_probe=remaining()<=0 or (not split and probes>=self.POLL_ATTEMPTS)
                 try:
                     data=await self._probe(job_id,graph,token,published)
                 except GraphError as exc:
-                    if exc.status!='rate_limited':
+                    outcome=self._get_outcome(exc)
+                    if outcome=='rate_limited':
+                        index=len(delays)-1
+                    elif not post_finish or outcome not in ('server_error','timeout','network'):
                         raise
+                    previous_failed=False
                     data=None
-                    index=len(delays)-1
+                except AppError as exc:
+                    if not post_finish or exc.code!='reel_provider_failed' or previous_failed:
+                        raise
+                    previous_failed=True
+                    data=None
+                else:
+                    previous_failed=False
+                    if not split:
+                        index=0
             if data is not None:
                 return data
             budget=remaining()

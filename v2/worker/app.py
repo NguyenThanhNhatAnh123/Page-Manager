@@ -1,11 +1,8 @@
 """Private Python Meta worker. All public access is through the Rust gateway."""
 import asyncio
-import base64
 from contextlib import asynccontextmanager,suppress,nullcontext
 from datetime import datetime,timezone
 from datetime import timedelta
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -18,7 +15,6 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
-from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from fastapi import FastAPI,Request,Query,HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -33,6 +29,7 @@ from page_manager.errors import AppError
 from page_manager.inputs import ConnectionInput,ConnectionUpdate,PageRefresh,PageEdit,PageEditSource,PageManagementRevision
 from page_manager.postgres import prepare,pooled_connection,close_pools
 from page_manager.reel_assets import TokenReelAssets,ReelAssetError,ReelAssetTooLarge,MAX_VIDEO_BYTES
+from .workspace_secrets import SecretBox
 from .publication import DirectReelInput as TokenReelInput,DirectReelScheduler,configured_slots,ensure_meta_writes_allowed,queue_pilot_owners
 from page_manager.avatars import PageAvatars,AvatarUnavailable
 from .analytics import Analytics,ID
@@ -50,16 +47,6 @@ def central_lease():
     # The scheduler's advisory-lock lease outlives any pooled checkout, so it
     # must be a dedicated raw connection that is never returned to the pool.
     return psycopg.connect(os.environ['DATABASE_URL'],row_factory=dict_row,connect_timeout=5,prepare_threshold=None)
-
-
-class SecretBox:
-    def __init__(self,owner):
-        master=base64.urlsafe_b64decode(os.environ['PM_ENCRYPTION_KEY'])
-        self.box=Fernet(base64.urlsafe_b64encode(hmac.digest(master,owner.encode(),'sha256')))
-    def encrypt(self,value):return 'pmv2:'+self.box.encrypt(value.encode()).decode()
-    def decrypt(self,value):
-        if not isinstance(value,str) or not value.startswith('pmv2:'):raise ValueError('Token cần được chuyển đổi trên máy cũ.')
-        return self.box.decrypt(value[5:].encode()).decode()
 
 
 class Workspace:

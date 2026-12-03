@@ -63,7 +63,7 @@ try {
     Checked (Join-Path $pgBin 'createdb.exe') @('-h','127.0.0.1','-p','55433','-U','postgres','queue_test')
     $env:PM_TEST_DATABASE_URL = 'postgresql://postgres@127.0.0.1:55433/queue_test'
     $env:DATABASE_URL = $env:PM_TEST_DATABASE_URL
-    Checked $pythonExe @('-m','pytest','tests/test_phased_queue.py','-q')
+    Checked $pythonExe @('-m','pytest','tests/test_phased_queue.py','tests/test_reel_reconciliation.py','-q')
     $env:PM_TEST_DATABASE_URL = 'postgresql://postgres@127.0.0.1:55433/postgres'
     $env:DATABASE_URL = $env:PM_TEST_DATABASE_URL
     Checked $pythonExe @('-m','pytest','tests/test_worker.py','tests/test_mcp_page_edits.py','tests/test_page_images.py','tests/test_server.py','tests/test_windows_native.py','tests/test_transfer_windows.py','tests/test_deployment.py','tests/test_public_updates.py','-q')
