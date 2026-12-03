@@ -193,8 +193,10 @@ try {
             Invoke-Checked $newPython (@($imageScript,'switch')+$imageArgs)
         } elseif ($DrainScheduledJobs) {
             [IO.File]::WriteAllText($maintenance,'Reviewed code deployment')
-            Invoke-Checked $newPython @($videoScript,'quiesce','--config',$config,'--previous',$previous,'--state',$StateDirectory,'--task',$TaskName,'--journal',$videoJournal)
+            Invoke-Checked $newPython @((Join-Path $newApp 'scripts\image_storage.py'),'wait-idle','--config',$config)
             $stopped=$true
+            Stop-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName -TimeoutSeconds 300
+            if ((Get-PageManagerInstances -TaskName $TaskName) -ne 0) { throw 'Runtime has not exited.' }
             Invoke-Checked $newPython (@($stateScript,'--config',$config,'--write',$baseline)+$stateFlags)
         } else {
             Stop-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName
@@ -244,11 +246,11 @@ try {
                 [IO.File]::WriteAllBytes($config,[IO.File]::ReadAllBytes($configBackup))
                 if (Test-Path -LiteralPath $maintenance) { Remove-Item -LiteralPath $maintenance }
             }
-            if ($ImageDestination -and !$switched -and (Get-PageManagerInstances -TaskName $TaskName) -gt 0) {
+            if ($DrainScheduledJobs -and !$switched -and (Get-PageManagerInstances -TaskName $TaskName) -gt 0) {
                 # The old task registration is still intact. It may be shutting down.
                 $deadline=[DateTime]::UtcNow.AddSeconds(180)
                 while ((Get-PageManagerInstances -TaskName $TaskName) -gt 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
-                if ((Get-PageManagerInstances -TaskName $TaskName) -gt 0) { throw 'Old runtime still stopping; source images are intact.' }
+                if ((Get-PageManagerInstances -TaskName $TaskName) -gt 0) { throw 'Old runtime still stopping; task registration retained.' }
             }
             Register-ScheduledTask -TaskName $TaskName -TaskPath '\PageManager\' -Xml (Get-Content -LiteralPath $savedTask -Raw) -Force | Out-Null
             Start-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName

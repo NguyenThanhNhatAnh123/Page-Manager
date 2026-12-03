@@ -1,6 +1,10 @@
 """Direct publication policy for v2, independent of legacy Telegram review."""
 from typing import Literal
 import os
+import json
+import logging
+from pathlib import Path
+from uuid import UUID
 
 from page_manager.reel_inputs import TokenReelInput
 from page_manager.reel_scheduler import TokenReelScheduler
@@ -16,6 +20,23 @@ PUBLICATION_POLICY = {
 
 def dev_read_only():
     return os.environ.get('PM_DEV_READ_ONLY') == '1'
+
+
+def queue_pilot_owners():
+    marker=os.environ.get('PM_VIDEO_MAINTENANCE_FILE')
+    if not marker:
+        return set()
+    path=Path(marker).with_name('queue-pilot.json')
+    try:
+        owners=json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(owners,list):
+            raise ValueError('Expected an owner list')
+        return {str(UUID(owner)) for owner in owners}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, TypeError, AttributeError):
+        logging.getLogger(__name__).warning('Invalid queue pilot configuration')
+        return set()
 
 
 def publication_policy():
@@ -68,8 +89,47 @@ class DirectReelScheduler(TokenReelScheduler):
     Legacy review tables may remain as history in an upgraded v2 namespace.
     Neither their settings nor queued review tickets control v2 publication.
     """
+    def _recover(self):
+        # Only reattach waits explicitly parked by this scheduler. Other interrupted
+        # writes retain the conservative recovery rules, including a lost start ACK.
+        with self.store.connect() as db:
+            parked=db.execute("""SELECT * FROM reel_jobs WHERE archived_at IS NULL AND
+                ((status='processing' AND step='meta_processing') OR
+                 (status='verifying' AND step='meta_publication'))""").fetchall()
+            for record in parked:
+                row=self.store._reel_row(record)
+                cp=row['checkpoint']
+                if not row.get('video_id') or cp.get('cancel_requested'):
+                    continue
+                # A manual verification can originate from a row with no finish
+                # intent. Never turn that verification into permission to publish.
+                read_only=row['step']=='meta_publication' and self._read_only(row)
+                clean_upload=(row['step']=='meta_processing' and cp.get('start_ack')
+                              and cp.get('upload_ack') and not self._read_only(row))
+                if clean_upload or read_only:
+                    db.execute("UPDATE reel_jobs SET status='scheduled',step='resume_meta' WHERE id=?",(row['id'],))
+        super()._recover()
+
+    def _due(self):
+        if not self.split_waits:
+            return super()._due()
+        # Keep a single busy token from hiding eligible work beyond the first page.
+        clauses=["status='scheduled'", "archived_at IS NULL", "julianday(scheduled_at)<=julianday(?)"]
+        args=[self._now()]
+        for column,reserved,locks in (('page_id',self.page_jobs,self.manager.page_locks),
+                                      ('connection_id',self.connection_jobs,self.manager.locks)):
+            keys=set(reserved).union(key for key,lock in locks.items() if lock.locked())
+            if keys:
+                clauses.append(column+' NOT IN ('+','.join('?' for _ in keys)+')')
+                args.extend(keys)
+        with self.store.connect() as db:
+            query=('SELECT * FROM (SELECT reel_jobs.*, row_number() OVER '
+                   '(PARTITION BY connection_id ORDER BY scheduled_at,id) AS source_rank FROM reel_jobs WHERE '
+                   +' AND '.join(clauses)+') AS due WHERE source_rank=1 ORDER BY scheduled_at,id LIMIT 32')
+            return [self.store._reel_row(row) for row in db.execute(query,args)]
+
     def status(self):
-        values=super().status() | {'publication_policy': publication_policy()}
+        values=super().status() | {'publication_policy': publication_policy(), 'split_meta_wait': self.split_waits, 'waiting_meta_count': len(self.waiting_meta)}
         if dev_read_only():values.update(scheduler_running=False,scheduler_healthy=True,active_count=0,publication_disabled=True)
         return values
 

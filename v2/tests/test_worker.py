@@ -130,14 +130,14 @@ def runtime(tmp_path_factory):
     yield registry,app,owners
 
 
-def connect(workspace,label='Test source'):
+def connect(workspace,label='Test source',pid='555'):
     from page_manager.inputs import ConnectionInput
     manager=workspace.manager
     row=manager.save_connection(ConnectionInput(label=label,token_type='system_user',token='FakeSystemUserToken_'+workspace.owner,business_id='111'))
     cid=row['id'];source=manager.store.connection(cid)
-    manager.store.sync(cid,source['token_revision'],[{'id':'555','name':label+' Page','sources':['assigned_pages'],'tasks':['CREATE_CONTENT','ANALYZE'],'encrypted_page_token':manager.secrets.encrypt('FakePageToken')}],True,'working',None,{'id':'777'})
-    with manager.store.connect() as db:page=db.execute("SELECT management_revision FROM pages WHERE id='555'").fetchone()
-    manager.manage_page('555',page['management_revision'],information_status='updated')
+    manager.store.sync(cid,source['token_revision'],[{'id':pid,'name':label+' Page','sources':['assigned_pages'],'tasks':['CREATE_CONTENT','ANALYZE'],'encrypted_page_token':manager.secrets.encrypt('FakePageToken')}],True,'working',None,{'id':'777'})
+    with manager.store.connect() as db:page=db.execute("SELECT management_revision FROM pages WHERE id=?",(pid,)).fetchone()
+    manager.manage_page(pid,page['management_revision'],information_status='updated')
     return cid
 
 
@@ -162,7 +162,7 @@ def test_database_rejects_twenty_first_user(runtime):
             db.execute("INSERT INTO pm_users(id,username,password_hash,role) VALUES(%s,'test_user21','x','owner')",(str(uuid4()),))
 
 
-def make_job(workspace):
+def make_job(workspace,pid='555'):
     manager=workspace.manager
     asset_id=uuid4().hex;raw=b'fixture bytes for checkpoint protocol'
     path=workspace.assets.files.root/(asset_id+'.mp4')
@@ -170,7 +170,7 @@ def make_job(workspace):
     asset={'id':asset_id,'name':'fixture.mp4','path':str(path),'size':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'mime':'video/mp4'}
     manager.store.reel_asset_save(asset)
     stamp=(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat()
-    values={'request_id':str(uuid4()),'page_id':'555','page_name':'Test Page','connection_id':1,'connection_label':'Source','token_revision':manager.store.connection(1)['token_revision'],'asset_id':asset_id,'asset_name':'fixture.mp4','caption':'Caption','scheduled_at':stamp,'scheduled_local':'2026-11-16T08:00:00','timezone':'UTC','fold':0,'approval_policy':None}
+    values={'request_id':str(uuid4()),'page_id':pid,'page_name':'Test Page','connection_id':1,'connection_label':'Source','token_revision':manager.store.connection(1)['token_revision'],'asset_id':asset_id,'asset_name':'fixture.mp4','caption':'Caption','scheduled_at':stamp,'scheduled_local':'2026-11-16T08:00:00','timezone':'UTC','fold':0,'approval_policy':None}
     return manager.store.reel_create(values),values
 
 

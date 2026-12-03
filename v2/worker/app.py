@@ -33,7 +33,7 @@ from page_manager.errors import AppError
 from page_manager.inputs import ConnectionInput,ConnectionUpdate,PageRefresh,PageEdit,PageEditSource,PageManagementRevision
 from page_manager.postgres import prepare,pooled_connection,close_pools
 from page_manager.reel_assets import TokenReelAssets,ReelAssetError,ReelAssetTooLarge,MAX_VIDEO_BYTES
-from .publication import DirectReelInput as TokenReelInput,DirectReelScheduler,ensure_meta_writes_allowed
+from .publication import DirectReelInput as TokenReelInput,DirectReelScheduler,ensure_meta_writes_allowed,queue_pilot_owners
 from page_manager.avatars import PageAvatars,AvatarUnavailable
 from .analytics import Analytics,ID
 from .catalog import ranked_pages,calendar_groups
@@ -75,6 +75,7 @@ class Workspace:
         self.manager.capacity=registry.read_slots
         self.assets=VideoLibrary(video_workspace(self.owner,self.root),self.manager.store)
         self.scheduler=DirectReelScheduler(self.manager,self.assets)
+        self.scheduler.poll_slots=registry.reel_poll_slots
         self.scheduler.capacity=registry.publish_slots
         self.analytics=Analytics(self.manager,registry.analytics_slots)
         self.avatars=PageAvatars(self.manager)
@@ -86,6 +87,8 @@ class Workspace:
 class Registry:
     def __init__(self):
         self.workspaces={};self.sync_tasks={};self.page_locks={}
+        self.reel_poll_slots=asyncio.Semaphore(6)
+        self.owner_cursor=0
         self.publish_slots=asyncio.Semaphore(4);self.read_slots=asyncio.Semaphore(6);self.analytics_slots=asyncio.Semaphore(2)
         self.image_slots=asyncio.Semaphore(2)
         self.sync_slots=asyncio.Semaphore(2)
@@ -176,9 +179,16 @@ class Registry:
                         try:await self.workspaces.pop(owner).scheduler.shutdown()
                         except Exception as error:logging.getLogger(__name__).warning('Workspace %s cleanup failed (%s)',owner,type(error).__name__)
                 ready={}
+                pilot=await asyncio.to_thread(queue_pilot_owners)
+                if users:
+                    offset=self.owner_cursor%len(users)
+                    users=users[offset:]+users[:offset]
+                    self.owner_cursor=offset+1
                 for user in users:
                     try:
-                        workspace=self.get(user['id']);workspace.scheduler.tick();ready[user['id']]=workspace
+                        workspace=self.get(user['id'])
+                        workspace.scheduler.split_waits=str(user['id']) in pilot
+                        workspace.scheduler.tick();ready[user['id']]=workspace
                     except Exception as error:logging.getLogger(__name__).warning('Workspace %s tick failed (%s)',user['id'],type(error).__name__)
                     # A full pass over twenty backlogged owners may exceed the
                     # readiness interval while still making steady progress.
