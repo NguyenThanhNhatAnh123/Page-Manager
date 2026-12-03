@@ -11,6 +11,7 @@ import sys
 import time
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from tests.test_worker import ROOT, PublishingGraph, connect, make_job, runtime
@@ -232,7 +233,7 @@ async def test_split_can_cancel_during_meta_backoff(runtime,monkeypatch):
     assert graph.mutations==['start','upload']
 
 
-async def test_split_deadline_includes_wait_for_an_http_permit(runtime):
+async def test_split_expiring_in_permit_queue_performs_one_final_get(runtime):
     registry,_,owners=runtime
     ws=registry.get(owners[16])
     connect(ws)
@@ -240,14 +241,165 @@ async def test_split_deadline_includes_wait_for_an_http_permit(runtime):
     sch=ws.scheduler
     sch.waiting_meta.add(job['id'])
     sch.poll_slots=asyncio.Semaphore(0)
-    sch.meta_wait_seconds['processing']=.05
+    elapsed=0
+    epoch=datetime.now(timezone.utc)
+    sch.clock=lambda:epoch+timedelta(seconds=elapsed)
+    sch.monotonic=lambda:elapsed
     sch._begin_wait(job['id'],'processing','processing','Fixture')
     graph=PublishingGraph()
-    async def unexpected(*args):
-        pytest.fail('Expired permit wait must not reach the provider')
-    graph.reel_status=unexpected
+    reads=[]
+    async def status(token,pid,vid):
+        assert sch.poll_slots.locked()
+        reads.append(elapsed)
+        return {'video_id':vid,'owner_matches':True,'published':False,'upload_complete':False}
+    graph.reel_status=status
+    ws.manager.store.reel_checkpoint(job['id'],{'start_ack':True,'upload_ack':True},video_id='700001')
     try:
-        result=await asyncio.wait_for(sch._poll(job['id'],graph,'FixtureOnly',published=False),1)
-        assert result is None and not graph.mutations
+        task=asyncio.create_task(sch._poll(job['id'],graph,'FixtureOnly',published=False))
+        await asyncio.sleep(0)
+        elapsed=7200
+        assert not reads
+        sch.poll_slots.release()
+        assert await asyncio.wait_for(task,1) is None
+        assert reads==[7200] and not graph.mutations
+        assert not sch.poll_slots.locked()
     finally:
         sch.waiting_meta.discard(job['id'])
+
+
+async def test_api_and_mcp_manual_verification_refresh_only_the_manual_deadline(runtime,monkeypatch):
+    from worker import app as module
+    registry,app,owners=runtime
+    owner=owners[17]
+    ws=registry.get(owner)
+    connect(ws)
+    (job,_),_=make_job(ws)
+    sch=ws.scheduler
+    graph=PublishingGraph()
+    sch.graph_factory=lambda:graph
+    sch.split_waits=True
+    sch.meta_wait_seconds['publication']=2
+    epoch=datetime.now(timezone.utc)
+    elapsed=0
+    published=False
+    reads=[]
+    sch.clock=lambda:epoch+timedelta(seconds=elapsed)
+    sch.monotonic=lambda:elapsed
+    async def wait(seconds):
+        nonlocal elapsed
+        elapsed+=seconds
+    async def status(token,pid,vid):
+        reads.append((elapsed,vid))
+        return {'video_id':vid,'owner_matches':True,'published':published,'upload_complete':True,
+                'published_url':'https://www.facebook.com/reel/'+vid if published else None}
+    sch._wait=wait
+    graph.reel_status=status
+    monkeypatch.setattr(ws.manager,'_edit_token',fake_token)
+    monkeypatch.setattr(module,'registry',registry)
+    sch.tick()
+    await asyncio.gather(*list(sch.jobs.values()))
+    assert graph.mutations==['start','upload','finish']
+    headers={'x-pm-internal':os.environ['PM_INTERNAL_KEY'],'x-pm-workspace':owner,'x-pm-capability':'write'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test',headers=headers) as client:
+        for i,route in enumerate(('mcp','api','mcp')):
+            elapsed+=7200
+            manual_start=sch._now()
+            reads.clear()
+            published=i==2
+            if route=='mcp':
+                response=await client.post('/mcp',json={'jsonrpc':'2.0','id':1,'method':'tools/call',
+                    'params':{'name':'pages_reel_verify','arguments':{'job_id':job['id']}}})
+                assert response.json()['result']['isError'] is False
+            else:
+                response=await client.post(f"/api/reels/{job['id']}/verify")
+            assert response.status_code==200
+            await asyncio.gather(*list(sch.jobs.values()))
+            row=ws.manager.store.reel_job(job['id'])
+            assert row['status']==('completed' if published else 'needs_review')
+            assert row['request_id']==job['request_id'] and row['video_id']=='700001'
+            assert len(reads)==(1 if published else 2) and all(vid=='700001' for _,vid in reads)
+            assert graph.mutations==['start','upload','finish']
+            anchors=row['checkpoint']['meta_wait_started_at']
+            assert anchors['publication']==epoch.isoformat() and anchors['publication_manual']==manual_start
+
+
+async def test_restart_after_deadline_probes_each_bound_video_once(runtime,monkeypatch):
+    from worker.publication import DirectReelScheduler
+    registry,_,owners=runtime
+    ws=registry.get(owners[18])
+    connect(ws)
+    monkeypatch.setattr(ws.manager,'_edit_token',fake_token)
+    now=datetime.now(timezone.utc)
+    old=now-timedelta(hours=2)
+    for phase,outcome in (('processing','pending'),('processing','published'),('processing','ready'),
+                          ('publication','pending'),('publication','published'),('publication_manual','pending')):
+        (job,_),_=make_job(ws)
+        jid=job['id']
+        writing=phase=='processing' and outcome=='ready'
+        flags={'start_attempted':True,'start_ack':True,'upload_attempted':True,'upload_ack':True}
+        if phase=='publication':
+            flags.update(finish_attempted=True,finish_ack=True)
+        store=ws.manager.store
+        store.reel_checkpoint(jid,flags,video_id='700001')
+        ws.scheduler.clock=lambda:old
+        ws.scheduler.waiting_meta.add(jid)
+        ws.scheduler._begin_wait(jid,phase,'processing' if phase=='processing' else 'verifying','Fixture')
+        ws.scheduler.waiting_meta.discard(jid)
+        graph=PublishingGraph()
+        reads=[]
+        async def status(token,pid,vid):
+            reads.append(store.reel_job(jid)['step'])
+            done=outcome=='published' or graph.finished
+            return {'video_id':vid,'owner_matches':True,'published':done,'upload_complete':outcome!='pending',
+                    'published_url':'https://www.facebook.com/reel/'+vid if done else None}
+        graph.reel_status=status
+        sch=DirectReelScheduler(ws.manager,ws.assets,graph_factory=lambda:graph,clock=lambda:now)
+        assert store.reel_job(jid)['step']==('resume_manual' if phase=='publication_manual' else 'resume_meta')
+        sch.tick()
+        await asyncio.wait_for(sch.jobs[jid],3)
+        row=store.reel_job(jid)
+        assert row['status']==('needs_review' if outcome=='pending' else 'completed')
+        assert row['checkpoint']['meta_wait_started_at'][phase]==old.isoformat()
+        assert row['video_id']=='700001' and row['request_id']==job['request_id']
+        assert reads==['meta_'+phase]+(['meta_publication'] if writing else [])
+        assert graph.mutations==(['finish'] if writing else [])
+
+
+async def test_cancel_manual_verification_queued_for_last_meta_read(runtime,monkeypatch):
+    registry,_,owners=runtime
+    ws=registry.get(owners[19])
+    connect(ws)
+    (job,_),_=make_job(ws)
+    sch=ws.scheduler
+    sch.split_waits=True
+    sch.meta_wait_seconds['publication']=1
+    epoch=datetime.now(timezone.utc)
+    elapsed=0
+    sch.clock=lambda:epoch+timedelta(seconds=elapsed)
+    sch.monotonic=lambda:elapsed
+    graph=PublishingGraph()
+    sch.graph_factory=lambda:graph
+    reads=[]
+    async def status(token,pid,vid):
+        reads.append(vid)
+        return {'video_id':vid,'owner_matches':True,'published':False,'upload_complete':True}
+    graph.reel_status=status
+    ws.manager.store.reel_checkpoint(job['id'],{'start_attempted':True,'start_ack':True,'upload_attempted':True,
+        'upload_ack':True,'finish_attempted':True,'finish_ack':True},video_id='700001',status='needs_review')
+    monkeypatch.setattr(ws.manager,'_edit_token',fake_token)
+    queued=asyncio.Event()
+    async def wait(seconds):
+        nonlocal elapsed
+        elapsed+=seconds
+        sch.poll_slots=asyncio.Semaphore(0)
+        queued.set()
+    sch._wait=wait
+    await sch.verify(job['id'])
+    await asyncio.wait_for(queued.wait(),2)
+    await sch.cancel(job['id'])
+    sch.poll_slots.release()
+    await asyncio.sleep(0)
+    row=ws.manager.store.reel_job(job['id'])
+    assert row['checkpoint']['cancel_requested'] and row['status']=='needs_review'
+    assert row['video_id']=='700001' and row['request_id']==job['request_id']
+    assert reads==['700001'] and not graph.mutations and not sch.waiting_meta

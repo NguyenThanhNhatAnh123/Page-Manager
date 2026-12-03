@@ -1,5 +1,4 @@
 """Scheduler protocol/recovery tests: temporary SQLite and fake Graph only."""
-from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime,timedelta,timezone
 import hashlib
@@ -86,8 +85,6 @@ def fixture(tmp_path,monkeypatch):
     scheduler=TokenReelScheduler(manager,assets,graph_factory=lambda:graph,clock=lambda:NOW);scheduler.POLL_ATTEMPTS=2
     async def thread(fn,*args):return fn(*args)
     async def wait(seconds=None):pass
-    # immediate() drives a fake Graph without a running event loop or network I/O.
-    monkeypatch.setattr(module.asyncio,'timeout',lambda seconds:nullcontext())
     monkeypatch.setattr(module.asyncio,'to_thread',thread);monkeypatch.setattr(scheduler,'_wait',wait)
     row=create(manager,asset,cid);graph.jid=row['id']
     return scheduler,manager,assets,graph,row
@@ -475,7 +472,7 @@ def test_split_meta_deadlines_and_poll_frequency(fixture,phase,ready_after,expec
     anchors=current['checkpoint']['meta_wait_started_at']
     assert anchors['processing']==NOW.isoformat()
     if expected=='needs_review':
-        assert elapsed==1800 and sum(is_public==(phase=='publication') for _,is_public in reads)==33
+        assert elapsed==1800 and sum(is_public==(phase=='publication') for _,is_public in reads)==34
     else:
         assert 360<=elapsed<=420
         assert datetime.fromisoformat(anchors['publication'])>=datetime.fromisoformat(anchors['processing'])

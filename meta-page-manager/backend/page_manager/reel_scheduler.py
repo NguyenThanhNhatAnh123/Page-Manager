@@ -15,6 +15,7 @@ from .publication_approvals import token_binding
 ATTEMPTS=('start_attempted','upload_attempted','finish_attempted')
 ACTIVE={'starting','uploading','processing','publishing','verifying'}
 PAUSED={'needs_user','needs_review'}
+RESUMING={'resume_meta','resume_manual'}
 
 
 class TokenReelScheduler:
@@ -127,7 +128,7 @@ class TokenReelScheduler:
     @staticmethod
     def _read_only(row):
         checkpoint=row['checkpoint']
-        return bool(checkpoint.get('uncertain') or checkpoint.get('finish_attempted') or any(
+        return bool(row['step']=='resume_manual' or checkpoint.get('uncertain') or checkpoint.get('finish_attempted') or any(
             checkpoint.get(phase+'_attempted') and not checkpoint.get(phase+'_ack') for phase in ('start','upload')))
 
     def _pause(self,job_id,message,*,uncertain=False):
@@ -151,7 +152,7 @@ class TokenReelScheduler:
                         self.store.reel_update(row['id'],step='approval',message=message)
                     continue
                 if row['page_id'] in self.page_jobs or row['connection_id'] in self.connection_jobs or self.manager._page_lock(row['page_id']).locked() or self.manager._lock(row['connection_id']).locked():
-                    if row['step'] not in ('waiting_page','resume_meta'):self.store.reel_update(row['id'],step='waiting_page',message='Đến giờ đăng; đang chờ Page hoặc nguồn token hoàn tất thao tác khác.')
+                    if row['step']!='waiting_page' and row['step'] not in RESUMING:self.store.reel_update(row['id'],step='waiting_page',message='Đến giờ đăng; đang chờ Page hoặc nguồn token hoàn tất thao tác khác.')
                     continue
                 try:
                     self._source(row)
@@ -169,7 +170,7 @@ class TokenReelScheduler:
         self.page_jobs[pid]=jid;self.connection_jobs[cid]=jid
         coroutine=None
         try:
-            self.store.reel_update(jid,status='verifying' if verify_only else 'starting',step='resume_meta' if row.get('step')=='resume_meta' else ('verifying' if verify_only else 'starting'),
+            self.store.reel_update(jid,status='verifying' if verify_only else 'starting',step=row['step'] if row.get('step') in RESUMING else ('verifying' if verify_only else 'starting'),
                                    message='Đang kiểm tra trạng thái Meta; không gửi lại video hoặc lệnh đăng.' if verify_only else 'Đến giờ đăng; đang xác nhận đúng Page và video đã chọn.',started_at=row.get('started_at') or self._now(),finished_at=None)
             coroutine=self._run(jid,verify_only=verify_only)
             task=asyncio.create_task(coroutine);self.jobs[jid]=task
@@ -201,7 +202,7 @@ class TokenReelScheduler:
         finally:
             self.waiting_meta.discard(job_id)
 
-    def _begin_wait(self,job_id,phase,status,message):
+    def _begin_wait(self,job_id,phase,status,message,*,new_manual=False):
         if job_id not in self.waiting_meta:
             self.store.reel_update(job_id,status=status,step=status,message=message)
             return
@@ -214,16 +215,18 @@ class TokenReelScheduler:
                 raise asyncio.CancelledError()
             cp=json.loads(row['checkpoint'])
             now=self._now()
-            cp.setdefault('meta_wait_started_at',{}).setdefault(phase,now)
+            anchors=cp.setdefault('meta_wait_started_at',{})
+            if new_manual:
+                anchors['publication_manual']=now
+            else:
+                anchors.setdefault(phase,now)
             db.execute('UPDATE reel_jobs SET checkpoint=?,status=?,step=?,message=?,updated_at=? WHERE id=?',
                        (json.dumps(cp,separators=(',',':')),status,'meta_'+phase,message,now,job_id))
 
     async def _probe(self,job_id,graph,token,published):
-        slots=self.poll_slots if job_id in self.waiting_meta else nullcontext()
+        row=self._guard(job_id,verification=published)
         try:
-            async with slots:
-                row=self._guard(job_id,verification=published)
-                data=await graph.reel_status(token,row['page_id'],row['video_id'])
+            data=await graph.reel_status(token,row['page_id'],row['video_id'])
         finally:
             self._guard(job_id,verification=published)
         if data.get('video_id')!=row['video_id'] or data.get('failed') or data.get('owner_conflict'):
@@ -235,9 +238,9 @@ class TokenReelScheduler:
             return data
         return None
 
-    async def _poll(self,job_id,graph,token,*,published):
+    async def _poll(self,job_id,graph,token,*,published,manual=False):
         if job_id in self.waiting_meta:
-            return await self._poll_until_deadline(job_id,graph,token,published)
+            return await self._poll_until_deadline(job_id,graph,token,published,manual)
         for index in range(self.POLL_ATTEMPTS):
             data=await self._probe(job_id,graph,token,published)
             if data is not None:
@@ -246,10 +249,10 @@ class TokenReelScheduler:
                 await self._wait()
         return None
 
-    async def _poll_until_deadline(self,job_id,graph,token,published):
+    async def _poll_until_deadline(self,job_id,graph,token,published,manual):
         phase='publication' if published else 'processing'
         cp=self.store.reel_job(job_id)['checkpoint']
-        started=datetime.fromisoformat(cp['meta_wait_started_at'][phase])
+        started=datetime.fromisoformat(cp['meta_wait_started_at']['publication_manual' if manual else phase])
         deadline=started+timedelta(seconds=self.meta_wait_seconds[phase])
         local_end=self.monotonic()+max(0,(deadline-self.clock()).total_seconds())
         def remaining():
@@ -258,35 +261,39 @@ class TokenReelScheduler:
         delays=(5,10,15,30,60)
         elapsed=(self.clock()-started).total_seconds()
         index=sum(elapsed>=t for t in (5,15,30,60))
-        while (budget:=remaining())>0:
-            try:
-                # Include time queued for a GET permit and time in the HTTP request.
-                async with asyncio.timeout(budget):
+        while True:
+            # A queued GET becomes the final probe if the deadline passes before
+            # admission. Never cancel it at the deadline and enqueue a second GET.
+            async with self.poll_slots:
+                last_probe=remaining()<=0
+                try:
                     data=await self._probe(job_id,graph,token,published)
-            except TimeoutError:
-                return None
-            except GraphError as exc:
-                if exc.code not in ('4','17','32','613') and exc.status!='rate_limited':
-                    raise
-                data=None
-                index=len(delays)-1
-            if remaining()<=0:
-                return None
+                except GraphError as exc:
+                    if exc.code not in ('4','17','32','613') and exc.status!='rate_limited':
+                        raise
+                    data=None
+                    index=len(delays)-1
             if data is not None:
                 return data
-            await self._wait(min(delays[index],remaining()))
+            budget=remaining()
+            if last_probe or budget<=0:
+                return None
+            await self._wait(min(delays[index],budget))
             index=min(index+1,len(delays)-1)
-        return None
 
-    async def _verify(self,job_id,graph,token):
+    async def _verify(self,job_id,graph,token,*,manual=False,new_manual=False):
         row=self.store.reel_job(job_id)
         if not row.get('video_id'):
             self._pause(job_id,'Chưa có mã video từ Meta. Không tạo phiên hoặc gửi lại bước chưa rõ kết quả.');return
-        self._begin_wait(job_id,'publication','verifying','Đang kiểm tra trạng thái xuất bản của đúng video; không bấm đăng lại.')
-        proof=await self._poll(job_id,graph,token,published=True)
+        self._begin_wait(job_id,'publication_manual' if manual else 'publication','verifying',
+                         'Đang kiểm tra trạng thái xuất bản của đúng video; không bấm đăng lại.',new_manual=new_manual)
+        proof=await self._poll(job_id,graph,token,published=True,manual=manual)
         if proof:
-            self.store.reel_update(job_id,status='completed',step='completed',message='Meta xác nhận Reel đã xuất bản trên đúng Page.',published_url=proof['published_url'],finished_at=self._now())
+            self._complete(job_id,proof)
         else:self._pause(job_id,'Chưa có xác nhận xuất bản từ Meta. Chỉ kiểm tra lại trạng thái; không tự gửi lại lệnh đăng.')
+
+    def _complete(self,job_id,proof):
+        self.store.reel_update(job_id,status='completed',step='completed',message='Meta xác nhận Reel đã xuất bản trên đúng Page.',published_url=proof['published_url'],finished_at=self._now())
 
     async def _send_video(self,job_id,graph,token):
         row=self._guard(job_id)
@@ -325,7 +332,7 @@ class TokenReelScheduler:
     async def _run(self,job_id,*,verify_only=False):
         initial=self.store.reel_job(job_id)
         try:
-            split=self.split_waits or initial['step']=='resume_meta'
+            split=self.split_waits or initial['step'] in RESUMING
             # Capture mode for the entire attempt, including a live pilot toggle.
             async with nullcontext() if split else self._send_slot(initial):
                 row=self.store.reel_job(job_id)
@@ -339,7 +346,9 @@ class TokenReelScheduler:
                         if not verify_only and any(row['checkpoint'].get(phase+'_attempted') and not row['checkpoint'].get(phase+'_ack') for phase in ('start','upload')):
                             self._pause(job_id,'Một bước trước chưa có phản hồi chắc chắn.',uncertain=True)
                         async with self._meta_wait(job_id,split):
-                            await self._verify(job_id,graph,token)
+                            await self._verify(job_id,graph,token,
+                                               manual=verify_only or initial['step']=='resume_manual',
+                                               new_manual=verify_only)
                         return
                     if initial['step']!='resume_meta' or not row['checkpoint'].get('upload_ack'):
                         async with self._send_slot(row) if split else nullcontext():
@@ -351,6 +360,9 @@ class TokenReelScheduler:
                             self._pause(job_id,'Meta chưa xác nhận nhận đủ video. Có thể Tiếp tục để kiểm tra; không tải lại video.')
                             return
                         if ready.get('published'):
+                            if split and ready.get('owner_matches') and ready.get('published_url'):
+                                self._complete(job_id,ready)
+                                return
                             await self._verify(job_id,graph,token)
                             return
                     async with self._send_slot(row) if split else nullcontext():
@@ -361,7 +373,7 @@ class TokenReelScheduler:
         except asyncio.CancelledError:
             row=self.store.reel_job(job_id);checkpoint=row['checkpoint']
             uncertain=any(checkpoint.get(phase+'_attempted') and not checkpoint.get(phase+'_ack') for phase in ('start','upload','finish'))
-            if self.closing and row['step'] in ('meta_processing','meta_publication') and not checkpoint.get('cancel_requested'):
+            if self.closing and row['step'] in ('meta_processing','meta_publication','meta_publication_manual') and not checkpoint.get('cancel_requested'):
                 # Durable polling boundary. The next scheduler will validate the checkpoint.
                 return
             if self.closing and not any(checkpoint.get(name) for name in ATTEMPTS):
