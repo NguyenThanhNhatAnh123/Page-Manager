@@ -502,7 +502,7 @@ def test_split_status_rate_limit_backs_off_and_keeps_the_same_video(fixture,code
     assert [c[0] for c in mutations(graph)]==['start','upload','finish']
 
 @pytest.mark.parametrize('split', [False, True])
-@pytest.mark.parametrize('first', ['80001', '4', '503', 'timeout', 'network', 'failed'])
+@pytest.mark.parametrize('first', ['80001', '4', '1', '2', 'transient_flag', '503', 'timeout', 'network', 'failed'])
 def test_post_finish_transient_get_is_read_again_without_repeating_writes(fixture, split, first, caplog):
     import logging
     from page_manager.reel_graph import ReelGraphClient
@@ -530,8 +530,10 @@ def test_post_finish_transient_get_is_read_again_without_repeating_writes(fixtur
         assert request.method == 'GET'
         reads.append(request.method)
         if len(reads) == 1:
-            if first in ('80001', '4'):
+            if first in ('80001', '4', '1', '2'):
                 return httpx.Response(400, json={'error': {'code': int(first)}})
+            if first == 'transient_flag':
+                return httpx.Response(400, json={'error': {'code': 99, 'is_transient': True}})
             if first == '503':
                 return httpx.Response(503, text='sensitive response')
             if first == 'timeout':
@@ -558,7 +560,8 @@ def test_post_finish_transient_get_is_read_again_without_repeating_writes(fixtur
     records = [json.loads(r.getMessage().split('reel_http ',1)[1]) for r in caplog.records
                if r.getMessage().startswith('reel_http ')]
     diag = [r for r in records if r['event'] == 'publication_probe']
-    expected = {'4':'rate_limited','80001':'rate_limited','503':'server_error','failed':'provider_failed'}
+    expected = {'4':'rate_limited','80001':'rate_limited','503':'server_error','failed':'provider_failed',
+                '1':'provider_transient','2':'provider_transient','transient_flag':'provider_transient'}
     assert [r['outcome'] for r in diag] == [expected.get(first,first), 'published']
     assert all(r['request_id'] == row['request_id'] for r in diag)
     if first == '503':
@@ -600,3 +603,70 @@ def test_post_finish_reads_stop_at_definitive_failure_or_deadline(fixture, split
         assert reads[-1] == (31 if split else 20)
     else:
         assert len(reads) == (2 if condition=='persistent_failure' else 1)
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('failure', ['80001','503','timeout','network','until_deadline'])
+def test_processing_get_retries_only_reads_after_upload_ack(fixture, split, failure):
+    from page_manager.reel_graph import ReelGraphClient
+
+    scheduler, manager, _, fake, row = fixture
+    scheduler.split_waits = split
+    scheduler.POLL_ATTEMPTS = 6
+    scheduler.meta_wait_seconds['processing'] = 40
+    elapsed = 0
+    reads = []
+    scheduler.clock = lambda: NOW + timedelta(seconds=elapsed)
+    scheduler.monotonic = lambda: elapsed
+
+    async def wait(seconds):
+        nonlocal elapsed
+        assert scheduler.poll_slots.in_use == 0
+        elapsed += seconds
+    scheduler._wait = wait
+
+    def respond(request):
+        assert request.method == 'GET' and request.url.path.endswith('/999')
+        reads.append(elapsed)
+        if failure == 'until_deadline' or (failure == '503' and len(reads) == 1):
+            return httpx.Response(503)
+        if len(reads) == 1:
+            if failure == '80001':
+                return httpx.Response(400, json={'error': {'code': 80001}})
+            if failure == 'timeout':
+                raise httpx.ReadTimeout('fixture')
+            raise httpx.ReadError('fixture')
+        return httpx.Response(200, json={'id':'999', 'published':False,
+                              'status':{'uploading_phase':{'status':'complete'}}})
+
+    original = fake.reel_status
+    async def status(token, page, video):
+        cp = manager.store.reel_job(row['id'])['checkpoint']
+        if cp.get('finish_ack'):
+            return await original(token, page, video)
+        assert cp['upload_ack'] and not cp.get('finish_attempted')
+        async with ReelGraphClient(transport=httpx.MockTransport(respond)) as graph:
+            return await graph.reel_status(token, page, video)
+    fake.reel_status = status
+    immediate(scheduler._run(row['id']))
+    saved = manager.store.reel_job(row['id'])
+    assert saved['request_id'] == row['request_id'] and saved['video_id'] == '999'
+    if failure == 'until_deadline':
+        assert saved['status'] == 'needs_review' and reads[-1] == (40 if split else 30)
+        assert [call[0] for call in mutations(fake)] == ['start','upload']
+    else:
+        assert saved['status'] == 'completed' and len(reads) == 2 and reads[1] > 0
+        assert [call[0] for call in mutations(fake)] == ['start','upload','finish']
+
+
+@pytest.mark.parametrize('code', [3,10,102,190,200,283,299])
+@pytest.mark.parametrize('http_status', [400,503])
+def test_transient_flag_does_not_override_a_permission_or_token_error(code,http_status):
+    from page_manager.reel_graph import ReelGraphClient
+    def respond(request):
+        return httpx.Response(http_status,json={'error':{'code':code,'is_transient':True}})
+    async def probe():
+        async with ReelGraphClient(transport=httpx.MockTransport(respond)) as graph:
+            with pytest.raises(GraphError) as error:
+                await graph.reel_status(TOKEN, '555', '999')
+            assert TokenReelScheduler._get_outcome(error.value) == 'get_error'
+    immediate(probe())

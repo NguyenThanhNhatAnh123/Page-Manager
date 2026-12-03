@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime,timedelta,timezone
 
 from .errors import AppError
-from .graph import GraphError,GraphMutationUncertain
+from .graph import GraphError,GraphMutationUncertain,graph_error_status
 from .reel_graph import ReelGraphClient
 from .reel_telemetry import ReelTelemetry
 from .publication_approvals import token_binding
@@ -283,18 +283,26 @@ class TokenReelScheduler:
 
     @staticmethod
     def _get_outcome(error):
+        code=int(error.code) if error.code is not None else None
+        # Provider permission/token codes take precedence over retry hints and HTTP status.
+        if code is not None and (code==3 or 200<=code<=299 or
+                                 graph_error_status({'code':code},200) in ('invalid','permission_limited')):
+            return 'get_error'
         if error.status=='rate_limited':
             return 'rate_limited'
         if error.reason in ('timeout','network','video_id_mismatch'):
             return error.reason
+        if code in (1,2) or error.provider_transient:
+            return 'provider_transient'
         if error.status=='error' and error.http_status is not None and 500<=error.http_status<=599:
             return 'server_error'
         return 'get_error'
 
     async def _poll(self,job_id,graph,token,*,published,manual=False):
-        post_finish=published and self.store.reel_job(job_id)['checkpoint'].get('finish_ack') is True
-        if job_id in self.waiting_meta or post_finish:
-            return await self._poll_until_deadline(job_id,graph,token,published,manual,post_finish)
+        checkpoint=self.store.reel_job(job_id)['checkpoint']
+        acknowledged=checkpoint.get('finish_ack' if published else 'upload_ack') is True
+        if job_id in self.waiting_meta or acknowledged:
+            return await self._poll_until_deadline(job_id,graph,token,published,manual,acknowledged)
         for index in range(self.POLL_ATTEMPTS):
             data=await self._probe(job_id,graph,token,published)
             if data is not None:
@@ -303,7 +311,7 @@ class TokenReelScheduler:
                 await self._wait()
         return None
 
-    async def _poll_until_deadline(self,job_id,graph,token,published,manual,post_finish):
+    async def _poll_until_deadline(self,job_id,graph,token,published,manual,acknowledged):
         phase='publication' if published else 'processing'
         cp=self.store.reel_job(job_id)['checkpoint']
         split=job_id in self.waiting_meta
@@ -335,12 +343,12 @@ class TokenReelScheduler:
                     outcome=self._get_outcome(exc)
                     if outcome=='rate_limited':
                         index=len(delays)-1
-                    elif not post_finish or outcome not in ('server_error','timeout','network'):
+                    elif not acknowledged or outcome not in ('server_error','provider_transient','timeout','network'):
                         raise
                     previous_failed=False
                     data=None
                 except AppError as exc:
-                    if not post_finish or exc.code!='reel_provider_failed' or previous_failed:
+                    if not (published and acknowledged) or exc.code!='reel_provider_failed' or previous_failed:
                         raise
                     previous_failed=True
                     data=None

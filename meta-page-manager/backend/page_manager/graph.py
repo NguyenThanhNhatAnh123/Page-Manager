@@ -28,10 +28,11 @@ def graph_error_status(error,http_status):
 
 
 class GraphError(ValueError):
-    def __init__(self,status='error',code=None,*,http_status=None,reason=None):
+    def __init__(self,status='error',code=None,*,http_status=None,reason=None,provider_transient=False):
         self.status=status;self.code=str(code) if type(code) is int else None
         self.http_status=http_status
         self.reason=reason
+        self.provider_transient=provider_transient
         messages={'invalid':'Token không hợp lệ, hết hạn hoặc đã bị thu hồi.','permission_limited':'Token chưa có quyền đọc dữ liệu được yêu cầu.',
                   'api_access_blocked':'Meta đang chặn quyền truy cập API của ứng dụng. Kiểm tra trạng thái ứng dụng trong Meta for Developers.',
                   'rate_limited':'Meta đang giới hạn lượt gọi. Hãy thử lại sau.','error':'Chưa đọc được dữ liệu Meta. Kiểm tra kết nối rồi thử lại.'}
@@ -75,7 +76,8 @@ class GraphClient:
                 if error or not 200<=response.status_code<300:
                     code=error.get('code') if isinstance(error,dict) else None
                     status=graph_error_status(error,response.status_code)
-                    raise GraphError(status,code,http_status=response.status_code)
+                    marked_transient=isinstance(error,dict) and error.get('is_transient') is True
+                    raise GraphError(status,code,http_status=response.status_code,provider_transient=marked_transient)
                 return body
         except GraphError:raise
         except httpx.TimeoutException:raise GraphError(reason='timeout') from None

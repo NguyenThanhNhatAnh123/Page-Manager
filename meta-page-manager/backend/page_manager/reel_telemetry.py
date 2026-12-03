@@ -27,7 +27,7 @@ class ReelTelemetry:
         logging.getLogger('uvicorn.error').info('reel_http %s', json.dumps(record, separators=(',', ':')))
 
     def publication_probe(self, outcome, error=None):
-        allowed = {'rate_limited','server_error','timeout','network','get_error','video_id_mismatch',
+        allowed = {'rate_limited','server_error','provider_transient','timeout','network','get_error','video_id_mismatch',
                    'owner_conflict','provider_failed','published','pending'}
         if outcome not in allowed:
             raise ValueError('Unknown publication probe outcome')
