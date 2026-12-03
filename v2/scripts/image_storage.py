@@ -139,15 +139,20 @@ def wait_idle(dsn, video_root):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['drain', 'switch', 'verify', 'cleanup'])
+    p.add_argument('action', choices=['drain', 'switch', 'verify', 'cleanup', 'wait-idle'])
     p.add_argument('--config', type=Path, required=True)
-    p.add_argument('--destination', type=Path, required=True)
-    p.add_argument('--journal', type=Path, required=True)
+    p.add_argument('--destination', type=Path)
+    p.add_argument('--journal', type=Path)
     args = p.parse_args()
     cfg = dotenv_values(args.config)
     if not cfg.get('PM_VIDEO_MAINTENANCE_FILE') or not Path(cfg['PM_VIDEO_MAINTENANCE_FILE']).is_file():
         raise ValueError('Runtime maintenance required')
     source = assert_directory(cfg['PM_DATA_DIR'])
+    if args.action == 'wait-idle':
+        wait_idle(cfg['DATABASE_URL'], cfg.get('PM_VIDEO_DIR') or source)
+        return
+    if not args.destination or not args.journal:
+        p.error('Image migration requires --destination and --journal')
     dest = assert_directory(args.destination)
     marker = dest / MARKER
     if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding='utf-8-sig') != 'PageManager private image storage':
