@@ -33,7 +33,7 @@ from page_manager.errors import AppError
 from page_manager.inputs import ConnectionInput,ConnectionUpdate,PageRefresh,PageEdit,PageEditSource,PageManagementRevision
 from page_manager.postgres import prepare,pooled_connection,close_pools
 from page_manager.reel_assets import TokenReelAssets,ReelAssetError,ReelAssetTooLarge,MAX_VIDEO_BYTES
-from .publication import DirectReelInput as TokenReelInput,DirectReelScheduler,ensure_meta_writes_allowed,queue_pilot_owners
+from .publication import DirectReelInput as TokenReelInput,DirectReelScheduler,configured_slots,ensure_meta_writes_allowed,queue_pilot_owners
 from page_manager.avatars import PageAvatars,AvatarUnavailable
 from .analytics import Analytics,ID
 from .catalog import ranked_pages,calendar_groups
@@ -75,6 +75,7 @@ class Workspace:
         self.manager.capacity=registry.read_slots
         self.assets=VideoLibrary(video_workspace(self.owner,self.root),self.manager.store)
         self.scheduler=DirectReelScheduler(self.manager,self.assets)
+        self.scheduler.telemetry_owner=self.owner
         self.scheduler.poll_slots=registry.reel_poll_slots
         self.scheduler.capacity=registry.publish_slots
         self.analytics=Analytics(self.manager,registry.analytics_slots)
@@ -87,9 +88,10 @@ class Workspace:
 class Registry:
     def __init__(self):
         self.workspaces={};self.sync_tasks={};self.page_locks={}
-        self.reel_poll_slots=asyncio.Semaphore(6)
+        self.reel_poll_slots = configured_slots('PM_REEL_POLL_SLOTS', 6, 30)
         self.owner_cursor=0
-        self.publish_slots=asyncio.Semaphore(4);self.read_slots=asyncio.Semaphore(6);self.analytics_slots=asyncio.Semaphore(2)
+        self.publish_slots = configured_slots('PM_PUBLISH_SLOTS', 4, 20)
+        self.read_slots=asyncio.Semaphore(6);self.analytics_slots=asyncio.Semaphore(2)
         self.image_slots=asyncio.Semaphore(2)
         self.sync_slots=asyncio.Semaphore(2)
         self.video_uploads=VideoUploads()
@@ -136,8 +138,9 @@ class Registry:
                 connections=(await asyncio.to_thread(workspace.manager.connections,limit=100))['items']
                 for connection in connections:
                     if connection['connected']:
-                        imminent=await asyncio.to_thread(self._imminent_job,workspace,connection['id'])
-                        if not imminent:
+                        # A regular requested sync may restore a throttled source even
+                        # with overdue jobs. Publication never retries a write here.
+                        if connection.get('status')=='rate_limited' or not await asyncio.to_thread(self._imminent_job,workspace,connection['id']):
                             with suppress(AppError):await workspace.manager.sync(connection['id'])
                 result=await workspace.analytics.refresh()
             await asyncio.to_thread(self._finish_sync,owner,requested_at,result)
@@ -436,7 +439,8 @@ async def metric_history(request:Request,video_id:str,days:int=Query(30,ge=1,le=
 
 @app.get('/api/reels/config')
 async def config(request:Request):
-    return {**ws(request).scheduler.status(),'max_video_bytes':MAX_VIDEO_BYTES,'max_parallel':4,'default_timezone':'America/Los_Angeles','retention_days':retention_days(),'protect_pending_jobs':True}
+    scheduler = ws(request).scheduler
+    return {**scheduler.status(),'max_video_bytes':MAX_VIDEO_BYTES,'max_parallel':scheduler.capacity.limit,'default_timezone':'America/Los_Angeles','retention_days':retention_days(),'protect_pending_jobs':True}
 
 
 @app.get('/api/reels/assets')

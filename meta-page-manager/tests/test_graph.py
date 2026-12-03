@@ -52,7 +52,7 @@ def test_cursor_pagination_rebuilds_only_official_get_endpoint_and_never_puts_to
     assert all(request.url.path=='/v26.0/me/accounts' for request in seen)
 
 
-@pytest.mark.parametrize('status,code,expected',[(401,190,'invalid'),(403,200,'permission_limited'),(429,4,'rate_limited'),(500,2,'error')])
+@pytest.mark.parametrize('status,code,expected',[(401,190,'invalid'),(403,200,'permission_limited'),(429,4,'rate_limited'),(400,80001,'rate_limited'),(403,80001,'rate_limited'),(400,80004,'rate_limited'),(429,None,'rate_limited'),(400,190,'invalid'),(500,2,'error')])
 def test_meta_error_messages_and_payloads_never_escape(status,code,expected):
     def respond(_):return httpx.Response(status,json={'error':{'code':code,'message':'private '+TOKEN,'error_data':{'token':TOKEN}}})
     with pytest.raises(GraphError) as caught:run_with(respond,lambda graph:graph.identity(TOKEN))
