@@ -38,7 +38,7 @@ from page_manager.avatars import PageAvatars,AvatarUnavailable
 from .analytics import Analytics,ID
 from .catalog import ranked_pages,calendar_groups
 from .sync_schedule import interval_hours,enqueue_due
-from .page_images import PageImageCache
+from .page_images import PageImageCache,image_workspace,image_retention_loop
 from .video_library import VideoLibrary,video_workspace,retention_days,retention_loop,assert_directory,maintenance
 from .video_uploads import VideoUploads,UploadTimedOut,receiving
 
@@ -79,7 +79,7 @@ class Workspace:
         self.analytics=Analytics(self.manager,registry.analytics_slots)
         self.avatars=PageAvatars(self.manager)
         self.invalidate_avatar=registry.invalidate_avatar
-        self.images=PageImageCache(self.root,capacity=registry.image_slots)
+        self.images=PageImageCache(image_workspace(self.owner,self.root),capacity=registry.image_slots)
         self.lock=asyncio.Lock();self.sync_lock=asyncio.Lock()
 
 
@@ -212,6 +212,7 @@ registry=Registry()
 async def lifespan(app):
     if len(os.environ.get('PM_INTERNAL_KEY',''))<48:raise RuntimeError('Configure PM_INTERNAL_KEY')
     retention_days()
+    if os.environ.get("PM_IMAGE_DIR"):assert_directory(os.environ["PM_IMAGE_DIR"])
     if os.environ.get('PM_VIDEO_DIR'):assert_directory(os.environ['PM_VIDEO_DIR'])
     lease=central_lease();lease.autocommit=True
     if not lease.execute('SELECT pg_try_advisory_lock(80218021) AS locked').fetchone()['locked']:
@@ -220,8 +221,11 @@ async def lifespan(app):
     with central() as db:db.execute("UPDATE public.pm_sync_requests SET status='pending',started_at=NULL WHERE status='running' AND requested_at>COALESCE(processed_at,'epoch'::timestamptz)")
     task=asyncio.create_task(registry.run())
     cleanup=asyncio.create_task(retention_loop(central))
+    image_cleanup=asyncio.create_task(image_retention_loop())
     try:yield
     finally:
+        image_cleanup.cancel()
+        with suppress(asyncio.CancelledError):await image_cleanup
         cleanup.cancel()
         with suppress(asyncio.CancelledError):await cleanup
         await registry.shutdown();task.cancel()

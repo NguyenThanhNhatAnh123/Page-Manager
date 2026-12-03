@@ -9,6 +9,7 @@ param(
     [ValidateRange(5,300)][int]$HealthTimeoutSeconds = 120,
     # Explicit operator-only migration. The automatic updater never supplies this.
     [string]$VideoDestination,
+    [string]$ImageDestination,
     # Operator-only code update: pause new work, wait for network jobs to finish,
     # then preserve every scheduled/unresolved job. Automatic CD never uses it.
     [switch]$DrainScheduledJobs,
@@ -17,6 +18,7 @@ param(
     [ValidatePattern('^[0-9a-f]{64}:[0-9a-f]{64}$')][string]$ReviewedPostgresAdapter
 )
 $ErrorActionPreference = 'Stop'
+if ($ImageDestination) { $DrainScheduledJobs = $true }
 if ($VideoDestination -and $DrainScheduledJobs) { throw 'Choose one reviewed deployment mode.' }
 if ($ReviewedPostgresAdapter -and !$DrainScheduledJobs) { throw 'Reviewed adapter updates require the operator drain mode.' }
 Set-StrictMode -Version Latest
@@ -93,6 +95,38 @@ try {
     $pausedHere = $false
     Invoke-Checked $python @((Join-Path $previous 'scripts\release_bundle.py'), '--bundle', $Bundle,
         '--commit', $ExpectedCommit, '--sha256', $ExpectedSha256, '--destination', $release)
+    $snapshotConfig = $config
+    if ($ImageDestination) {
+        Import-Module (Join-Path $newApp 'server\windows\Native-Tasks.psm1') -Force
+        $imageScript = Join-Path $newApp 'scripts\image_storage.py'
+        $imageJournal = Join-Path $audit 'image-manifest.json'
+        $ImageDestination = [IO.Path]::GetFullPath($ImageDestination)
+        if ($ImageDestination -notmatch '^[A-Za-z]:\\[\w .\\-]+$' -or [IO.Path]::GetFileName($ImageDestination) -ne 'images') { throw 'Use a dedicated images directory.' }
+        $cursor = $ImageDestination
+        while ($cursor) {
+            if ((Test-Path -LiteralPath $cursor) -and ((Get-Item -LiteralPath $cursor).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Linked image destination.' }
+            $cursor = Split-Path -Parent $cursor
+        }
+        $volume = Get-Volume -DriveLetter $ImageDestination.Substring(0,1)
+        if ($volume.FileSystem -ne 'NTFS' -or $volume.HealthStatus -ne 'Healthy' -or $volume.DriveType -ne 'Fixed') { throw 'Healthy fixed NTFS image volume required.' }
+        $marker = Join-Path $ImageDestination '.pagemanager-image-root'
+        if ((Test-Path -LiteralPath $ImageDestination) -and @(Get-ChildItem -LiteralPath $ImageDestination -Force).Count) {
+            if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or ((Get-Item -LiteralPath $marker).Attributes -band [IO.FileAttributes]::ReparsePoint) -or [IO.File]::ReadAllText($marker) -cne 'PageManager private image storage') { throw 'Image destination is already in use.' }
+        } else {
+            New-Item -ItemType Directory -Path $ImageDestination -Force | Out-Null
+            $acl = New-Object Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true,$false)
+            foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+                $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))
+            }
+            Set-Acl -LiteralPath $ImageDestination -AclObject $acl
+            [IO.File]::WriteAllText($marker,'PageManager private image storage')
+        }
+        Copy-Item -LiteralPath $config -Destination $configBackup
+        $snapshotConfig = $configBackup
+        $imageArgs = @('--config',$config,'--destination',$ImageDestination,'--journal',$imageJournal)
+    }
     if ($DrainScheduledJobs) {
         $stateScript=Join-Path $newApp 'scripts\deployment_state.py'
         $stateFlags=@('--drained')
@@ -148,6 +182,15 @@ try {
             Invoke-Checked $newPython @($videoScript,'quiesce','--config',$config,'--previous',$previous,'--state',$StateDirectory,'--task',$TaskName,'--journal',$videoJournal)
             $applyAttempted=$true
             Invoke-Checked $newPython @($videoScript,'switch','--config',$config,'--destination',$VideoDestination,'--state',$StateDirectory,'--journal',$videoJournal)
+        } elseif ($ImageDestination) {
+            [IO.File]::WriteAllText($maintenance,'Private image storage migration')
+            Invoke-Checked $newPython (@($imageScript,'drain')+$imageArgs)
+            $stopped=$true
+            Stop-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName -TimeoutSeconds 240
+            if ((Get-PageManagerInstances -TaskName $TaskName) -ne 0) { throw 'Runtime has not exited.' }
+            Invoke-Checked $newPython (@($stateScript,'--config',$snapshotConfig,'--write',$baseline)+$stateFlags)
+            $applyAttempted=$true
+            Invoke-Checked $newPython (@($imageScript,'switch')+$imageArgs)
         } elseif ($DrainScheduledJobs) {
             [IO.File]::WriteAllText($maintenance,'Reviewed code deployment')
             Invoke-Checked $newPython @($videoScript,'quiesce','--config',$config,'--previous',$previous,'--state',$StateDirectory,'--task',$TaskName,'--journal',$videoJournal)
@@ -173,9 +216,13 @@ try {
             Remove-Item -LiteralPath $maintenance
             @{current=$ExpectedCommit;previous=$null;failed=$null} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateDirectory 'updater.json') -Encoding UTF8
         } else {
-            Invoke-Checked $python (@($stateScript, '--config', $config, '--compare', $baseline)+$stateFlags)
+            Invoke-Checked $python (@($stateScript, '--config', $snapshotConfig, '--compare', $baseline)+$stateFlags)
+            if ($ImageDestination) {
+                Invoke-Checked $newPython (@($imageScript,'verify')+$imageArgs)
+            }
             if ($DrainScheduledJobs) {
                 $committed=$true
+                if ($ImageDestination) { Invoke-Checked $newPython (@($imageScript,'cleanup')+$imageArgs) }
                 Remove-Item -LiteralPath $maintenance
                 @{current=$ExpectedCommit;previous=$null;failed=$null} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateDirectory 'updater.json') -Encoding UTF8
             }
@@ -187,6 +234,9 @@ try {
         $failure = $_
         if ($stopped -and !$committed) {
             if ($switched) { Stop-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName }
+            if ($ImageDestination -and $applyAttempted) {
+                [IO.File]::WriteAllBytes($config,[IO.File]::ReadAllBytes($configBackup))
+            }
             if ($VideoDestination) {
                 if ($applyAttempted -and (Get-Content -LiteralPath $videoJournal -Raw | ConvertFrom-Json).phase -ne 'copied') {
                     Invoke-Checked $newPython @($videoScript,'rollback','--config',$config,'--journal',$videoJournal)
@@ -194,10 +244,16 @@ try {
                 [IO.File]::WriteAllBytes($config,[IO.File]::ReadAllBytes($configBackup))
                 if (Test-Path -LiteralPath $maintenance) { Remove-Item -LiteralPath $maintenance }
             }
+            if ($ImageDestination -and !$switched -and (Get-PageManagerInstances -TaskName $TaskName) -gt 0) {
+                # The old task registration is still intact. It may be shutting down.
+                $deadline=[DateTime]::UtcNow.AddSeconds(180)
+                while ((Get-PageManagerInstances -TaskName $TaskName) -gt 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
+                if ((Get-PageManagerInstances -TaskName $TaskName) -gt 0) { throw 'Old runtime still stopping; source images are intact.' }
+            }
             Register-ScheduledTask -TaskName $TaskName -TaskPath '\PageManager\' -Xml (Get-Content -LiteralPath $savedTask -Raw) -Force | Out-Null
             Start-PageManagerRuntime -StateDirectory $StateDirectory -TaskName $TaskName
             Wait-AppHealthy
-            if (!$VideoDestination -and (Test-Path -LiteralPath $baseline)) { Invoke-Checked $python (@($stateScript, '--config', $config, '--compare', $baseline)+$stateFlags) }
+            if (!$VideoDestination -and (Test-Path -LiteralPath $baseline)) { Invoke-Checked $python (@($stateScript, '--config', $snapshotConfig, '--compare', $baseline)+$stateFlags) }
             if ($DrainScheduledJobs -and (Test-Path -LiteralPath $maintenance)) { Remove-Item -LiteralPath $maintenance }
             [pscustomobject]@{ commit=$ExpectedCommit; release=$release; previous=$previous; status='rolled_back' } |
                 ConvertTo-Json | Set-Content -LiteralPath (Join-Path $audit 'result.json') -Encoding UTF8

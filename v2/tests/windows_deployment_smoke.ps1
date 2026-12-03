@@ -220,6 +220,43 @@ assert sorted(job['status'] for job in jobs)==['completed','needs_review','sched
 assert next(job for job in jobs if job['status']=='completed')['video_id']=='123456789'
 '@
     Checked $python @('-c',$verifyPending,$config)
+    # Verify image migration and rollback using generated pixels and a disposable SYSTEM task.
+    $imageDestination=Join-Path $root 'images'
+    $fixture=@'
+import hashlib,os,sys
+from pathlib import Path
+from dotenv import dotenv_values
+from PIL import Image
+from io import BytesIO
+cfg=dotenv_values(sys.argv[1])
+assert cfg['DATABASE_URL']==os.environ['PM_TEST_DATABASE_URL']
+old=next(Path(cfg['PM_DATA_DIR']).glob('*/page-image-cache'))
+buf=BytesIO()
+Image.new('RGB',(8,8),'blue').save(buf,format='PNG')
+raw=buf.getvalue()
+name=hashlib.sha256(b'image/png'+bytes([0])+raw).hexdigest()+'.png'
+source=old/name
+destination=Path(sys.argv[2])/old.parent.name/old.name/name
+if sys.argv[3]=='seed':
+    source.write_bytes(raw)
+elif sys.argv[3]=='rollback':
+    assert source.read_bytes()==raw and 'PM_IMAGE_DIR' not in cfg
+else:
+    assert destination.read_bytes()==raw and not source.exists() and Path(cfg['PM_IMAGE_DIR'])==Path(sys.argv[2])
+'@
+    Checked $python @('-c',$fixture,$config,$imageDestination,'seed')
+    $rejected=$false
+    try {
+        Deploy-Checked $drainDeploy @('-Bundle',$broken,'-ExpectedCommit',$env:GITHUB_SHA,'-ExpectedSha256',$brokenHash,
+            '-StateDirectory',$state,'-TaskName',$taskName,'-HealthTimeoutSeconds','15','-ImageDestination',$imageDestination)
+    } catch { $rejected=$true }
+    if (!$rejected) { throw 'Broken image release was accepted.' }
+    Wait-Healthy
+    Checked $python @('-c',$fixture,$config,$imageDestination,'rollback')
+    Deploy-Checked $drainDeploy @('-Bundle',$bundle,'-ExpectedCommit',$env:GITHUB_SHA,'-ExpectedSha256',$checksum,
+        '-StateDirectory',$state,'-TaskName',$taskName,'-ImageDestination',$imageDestination)
+    Wait-Healthy
+    Checked $python @('-c',$fixture,$config,$imageDestination,'verify')
     Write-Host 'Real SYSTEM deployment and failed-start rollback passed with configuration/read-only mode preserved.'
 } finally {
     if ($taskCreated) {

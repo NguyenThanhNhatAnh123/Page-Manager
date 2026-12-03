@@ -1,12 +1,13 @@
 """Stateless Streamable HTTP MCP, preserving the core Via Page tool names."""
 import json
+import asyncio
 import base64
 from fastapi import Request,HTTPException
 from fastapi.responses import JSONResponse,Response
 from pydantic import ValidationError
 from .publication import DirectReelInput as TokenReelInput,AGENT_INSTRUCTIONS,PUBLICATION_POLICY
 from .publication import dev_read_only,publication_policy
-from .page_images import (ImageReference,PageImageEdit,ImageUpload,apply_page_image,image_edit_status,
+from .page_images import (ImageReference,PageImageEdit,ImagePin,ImageUpload,apply_page_image,image_edit_status,
                          CurrentPageImages,current_page_images,upload_image_from_mcp,MCP_JSON_BYTES,MCP_IMAGE_BODY_BYTES)
 
 
@@ -56,7 +57,7 @@ def install(app,workspace_for,create_reel,reel_action):
         'pages_edit_options':('Đọc các trường Page được phép chỉnh sửa từ nguồn System User đã chọn.',EditOptions),
         'pages_categories':('Tìm danh mục Meta theo tên cho đúng Page và nguồn đã chọn; dùng ID kết quả trong category_ids của pages_edit. complete=false nghĩa là danh sách chưa đầy đủ.',PageCategories),
         'pages_images_upload_info':('Hướng dẫn tải ảnh JPEG/PNG từ máy khách vào kho riêng qua HTTP; chưa đổi Page, không nhận đường dẫn máy chủ hoặc URL ảnh.',{}),
-        'pages_images_list':('Danh sách ảnh tạm của chủ token, không trả đường dẫn file.',{'limit':{'type':'integer','minimum':1,'maximum':100},'offset':{'type':'integer','minimum':0}}),
+        'pages_images_list':('Danh sách ảnh và trạng thái ghim của chủ token, không trả đường dẫn file.',{'limit':{'type':'integer','minimum':1,'maximum':100},'offset':{'type':'integer','minimum':0}}),
         'pages_edit_image_status':('Đọc kết quả UUID đổi avatar/ảnh bìa trong đúng kho và Page; không tải ảnh hoặc gửi lại Meta.',ImageReference),
         'pages_images_current':('Đọc cover_photo_id hiện tại từ Meta để đối chiếu uploaded_photo_id. include_avatar=true trả thêm ảnh đại diện PNG an toàn ngay trong MCP, không cần mở Facebook.',CurrentPageImages),
         'pages_reels_upload_info':('Hướng dẫn tải video từ máy khách qua HTTP bằng cùng MCP token; không đọc đường dẫn trên máy chủ.',{}),
@@ -75,6 +76,7 @@ def install(app,workspace_for,create_reel,reel_action):
         'pages_refresh':('Đọc lại thông tin Page và bài đăng từ Meta.',RefreshPage),
         'pages_edit':('Sửa thông tin Page seller đã cho phép, đúng nguồn từ pages_edit_options. Giữ request_id cố định; accepted chỉ là Meta tiếp nhận. Nếu failed/unknown thì đọc lại Page, không tự tạo yêu cầu mới.',EditPage),
         'pages_edit_image':('Đổi avatar hoặc ảnh bìa bằng image_id từ pages_images_upload hoặc HTTP upload trong kho riêng. Giữ request_id UUID; dùng pages_edit_image_status nếu mất phản hồi, không tạo UUID mới để tự gửi lại.',PageImageEdit),
+        'pages_images_set_pin':('Ghim hoặc bỏ ghim ảnh trong kho riêng. Ảnh ghim vẫn tính hạn mức. Bỏ ghim bắt đầu lại 30 ngày lưu.',ImagePin),
         'pages_images_upload':('Tải JPEG/PNG tối đa 8 MB vào kho riêng qua MCP bằng image_base64 do máy khách mã hóa từ file; chưa đổi Page. Không in base64 trong chat. Ảnh lớn nên tải HTTP theo pages_images_upload_info, rồi gọi pages_edit_image.',ImageUpload),
         'pages_reel_create':('Tạo lịch Reel trực tiếp từ video seller đã giao; không duyệt Telegram hoặc hỏi lại. Dùng cùng request_id để chống trùng.',None),
         'pages_reel_now':('Đăng ngay Reel công khai từ video seller đã giao; không duyệt Telegram, không hỏi xác nhận lại. Dùng request_id cố định.',ImmediateReel),
@@ -164,14 +166,15 @@ def install(app,workspace_for,create_reel,reel_action):
                 elif name=='pages_categories':data=await manager.page_categories(parsed.page_id,parsed.connection_id,parsed.search)
                 elif name=='pages_images_upload_info':
                     from page_manager.images import MAX_IMAGE_BYTES,MAX_IMAGE_PIXELS
-                    from .page_images import TTL_SECONDS,MAX_CACHE_BYTES
+                    from .page_images import TTL_SECONDS,MAX_CACHE_BYTES,MAX_CACHE_FILES
                     data={'path':'/api/page-images','method':'POST','content_types':['image/jpeg','image/png'],
                           'authorization':'Bearer <same personal MCP token>','max_image_bytes':MAX_IMAGE_BYTES,
                           'max_image_pixels':MAX_IMAGE_PIXELS,'cache_ttl_seconds':TTL_SECONDS,'cache_quota_bytes':MAX_CACHE_BYTES,
-                          'mcp_upload_tool':'pages_images_upload',
+                          'max_files':MAX_CACHE_FILES,'pin_tool':'pages_images_set_pin','mcp_upload_tool':'pages_images_upload',
                           'apply_tool':'pages_edit_image','upload_changes_page':False,
                           'instructions':'Với HTTP path này, gửi byte ảnh từ máy khách, không gửi JSON/base64. Tải trực tiếp MCP dùng pages_images_upload. Lấy image.id từ phản hồi; truyền image_id, kind avatar/cover, Page/nguồn và UUID cố định vào pages_edit_image.'}
-                elif name=='pages_images_list':data=workspace.images.list(limit,offset)
+                elif name=='pages_images_list':data=await asyncio.to_thread(workspace.images.list,limit,offset)
+                elif name=='pages_images_set_pin':data={'image':await asyncio.to_thread(workspace.images.set_pin,parsed.image_id,parsed.pinned)}
                 elif name=='pages_images_upload':data=await upload_image_from_mcp(workspace,parsed)
                 elif name=='pages_edit_image_status':data=image_edit_status(workspace,parsed)
                 elif name=='pages_images_current':data=await current_page_images(workspace,parsed)

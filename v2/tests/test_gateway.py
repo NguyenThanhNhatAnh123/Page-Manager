@@ -323,6 +323,11 @@ async def test_image_upload_streams_above_json_limit_and_respects_token_and_work
             direct=await rpc(owner_token['token'],'pages_images_upload',{'mime':'image/png','image_base64':base64.b64encode(raw).decode('ascii')})
             assert direct['result']['isError'] is False
             assert json.loads(direct['result']['content'][0]['text'])['image']['id']==image['id']
+            pin={'image_id':image['id'],'pinned':True}
+            assert 'error' in await rpc(reader_token['token'],'pages_images_set_pin',pin)
+            assert (await rpc(other_token['token'],'pages_images_set_pin',pin))['result']['isError']
+            saved=await rpc(owner_token['token'],'pages_images_set_pin',pin)
+            assert json.loads(saved['result']['content'][0]['text'])['image']['expires_at'] is None
             mine=await rpc(owner_token['token'],'pages_images_list',{})
             foreign=await rpc(other_token['token'],'pages_images_list',{})
             assert image['id'] in {row['id'] for row in json.loads(mine['result']['content'][0]['text'])['items']}
