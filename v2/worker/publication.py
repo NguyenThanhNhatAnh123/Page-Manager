@@ -95,7 +95,8 @@ class DirectReelScheduler(TokenReelScheduler):
         with self.store.connect() as db:
             parked=db.execute("""SELECT * FROM reel_jobs WHERE archived_at IS NULL AND
                 ((status='processing' AND step='meta_processing') OR
-                 (status='verifying' AND step='meta_publication'))""").fetchall()
+                 (status='verifying' AND step='meta_publication') OR
+                 (status='starting' AND step='resume_meta'))""").fetchall()
             for record in parked:
                 row=self.store._reel_row(record)
                 cp=row['checkpoint']
@@ -103,8 +104,8 @@ class DirectReelScheduler(TokenReelScheduler):
                     continue
                 # A manual verification can originate from a row with no finish
                 # intent. Never turn that verification into permission to publish.
-                read_only=row['step']=='meta_publication' and self._read_only(row)
-                clean_upload=(row['step']=='meta_processing' and cp.get('start_ack')
+                read_only=row['step'] in ('meta_publication','resume_meta') and self._read_only(row)
+                clean_upload=(row['step'] in ('meta_processing','resume_meta') and cp.get('start_ack')
                               and cp.get('upload_ack') and not self._read_only(row))
                 if clean_upload or read_only:
                     db.execute("UPDATE reel_jobs SET status='scheduled',step='resume_meta' WHERE id=?",(row['id'],))

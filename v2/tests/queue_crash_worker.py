@@ -55,6 +55,9 @@ async def main():
     ws.manager._edit_token=fake_token
     row=ws.manager.store.reel_job(int(jid))
     if row['status']=='needs_review' and row['video_id']:
+        # A lost upload ACK can never have publication proof in this fake provider.
+        if not row['checkpoint'].get('upload_ack'):
+            sch.meta_wait_seconds['publication']=1
         await sch.verify(int(jid))
     else:
         sch.tick()

@@ -1,4 +1,5 @@
 """Scheduler protocol/recovery tests: temporary SQLite and fake Graph only."""
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime,timedelta,timezone
 import hashlib
@@ -84,7 +85,9 @@ def fixture(tmp_path,monkeypatch):
     manager.store.reel_asset_save(asset);assets=Assets(asset);graph=Graph();graph.store=manager.store
     scheduler=TokenReelScheduler(manager,assets,graph_factory=lambda:graph,clock=lambda:NOW);scheduler.POLL_ATTEMPTS=2
     async def thread(fn,*args):return fn(*args)
-    async def wait():pass
+    async def wait(seconds=None):pass
+    # immediate() drives a fake Graph without a running event loop or network I/O.
+    monkeypatch.setattr(module.asyncio,'timeout',lambda seconds:nullcontext())
     monkeypatch.setattr(module.asyncio,'to_thread',thread);monkeypatch.setattr(scheduler,'_wait',wait)
     row=create(manager,asset,cid);graph.jid=row['id']
     return scheduler,manager,assets,graph,row
@@ -438,3 +441,63 @@ def test_unready_page_can_still_verify_after_finish_without_mutating(fixture):
     immediate(scheduler._run(row['id'],verify_only=True))
     assert manager.store.reel_job(row['id'])['status']=='completed'
     assert not mutations(graph) and any(call[0]=='status' for call in graph.calls)
+
+@pytest.mark.parametrize('phase',['processing','publication'])
+@pytest.mark.parametrize('ready_after,expected',[(360,'completed'),(2000,'needs_review')])
+def test_split_meta_deadlines_and_poll_frequency(fixture,phase,ready_after,expected):
+    scheduler,manager,_,graph,job=fixture
+    scheduler.split_waits=True
+    elapsed=0
+    sleeps=[]
+    reads=[]
+    scheduler.clock=lambda:NOW+timedelta(seconds=elapsed)
+    scheduler.monotonic=lambda:elapsed
+    async def sleep(seconds):
+        nonlocal elapsed
+        assert not scheduler.poll_slots.locked()
+        sleeps.append(seconds)
+        elapsed+=seconds
+    scheduler._wait=sleep
+    async def status(token,pid,vid):
+        published=any(call[0]=='finish' for call in graph.calls)
+        reads.append((elapsed,published))
+        ready=elapsed>=ready_after
+        return {'video_id':vid,'owner_matches':True,'upload_complete':phase=='publication' or ready,
+                'published':published and (phase=='processing' or ready),
+                'published_url':'https://www.facebook.com/reel/'+vid}
+    graph.reel_status=status
+    immediate(scheduler._run(job['id']))
+    current=manager.store.reel_job(job['id'])
+    assert current['status']==expected
+    assert current['request_id']==job['request_id'] and current['video_id']=='999'
+    assert [c[0] for c in mutations(graph)]==(['start','upload'] if phase=='processing' and expected=='needs_review' else ['start','upload','finish'])
+    assert sleeps[:5]==[5,10,15,30,60] and all(delay<=60 for delay in sleeps)
+    anchors=current['checkpoint']['meta_wait_started_at']
+    assert anchors['processing']==NOW.isoformat()
+    if expected=='needs_review':
+        assert elapsed==1800 and sum(is_public==(phase=='publication') for _,is_public in reads)==33
+    else:
+        assert 360<=elapsed<=420
+        assert datetime.fromisoformat(anchors['publication'])>=datetime.fromisoformat(anchors['processing'])
+
+
+@pytest.mark.parametrize('code',[4,17,32,613])
+def test_split_status_rate_limit_backs_off_and_keeps_the_same_video(fixture,code):
+    scheduler,manager,_,graph,job=fixture
+    scheduler.split_waits=True
+    original=graph.reel_status
+    throttled=False
+    delays=[]
+    async def status(*args):
+        nonlocal throttled
+        if not throttled:
+            throttled=True
+            raise GraphError('rate_limited',code)
+        return await original(*args)
+    async def wait(seconds):delays.append(seconds)
+    graph.reel_status=status
+    scheduler._wait=wait
+    immediate(scheduler._run(job['id']))
+    assert delays==[60]
+    assert manager.store.reel_job(job['id'])['status']=='completed'
+    assert [c[0] for c in mutations(graph)]==['start','upload','finish']

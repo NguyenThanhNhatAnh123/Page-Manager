@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.test_worker import ROOT, connect, make_job, runtime
+from tests.test_worker import ROOT, PublishingGraph, connect, make_job, runtime
 
 
 def test_pilot_reload_is_exact_and_fails_closed(tmp_path,monkeypatch):
@@ -105,7 +105,12 @@ async def test_146_due_in_five_minutes(runtime, monkeypatch):
         monkeypatch.setattr(ws.manager, '_edit_token', fake_token)
         ws.scheduler.graph_factory = provider.client
         ws.scheduler.split_waits = True
-        ws.scheduler.POLL_SECONDS = 3 * scale
+        # Compress only the quick CI scenario. The realtime run uses the actual
+        # 5, 10, 15, 30 and 60 second polling intervals.
+        if scale != 1:
+            async def scaled_wait(seconds):
+                await asyncio.sleep(seconds * scale)
+            monkeypatch.setattr(ws.scheduler,'_wait',scaled_wait)
         work.append(ws)
         templates.append(values)
     start = datetime.now(timezone.utc) + timedelta(seconds=4)
@@ -158,3 +163,91 @@ def test_process_loss_never_repeats_a_write(runtime,tmp_path,index,cut,expected)
     sent=log.read_text().splitlines()
     expected_calls=['start'] if cut=='start' else ['start','upload'] if cut=='upload' else ['start','upload','finish']
     assert sent==expected_calls
+
+@pytest.mark.parametrize('index,phase',[(13,'processing'),(14,'publication')])
+async def test_two_restarts_share_original_phase_deadline(runtime,monkeypatch,index,phase):
+    from worker.publication import DirectReelScheduler
+    registry,_,owners=runtime
+    ws=registry.get(owners[index])
+    connect(ws)
+    (job,_),_=make_job(ws)
+    graph=PublishingGraph()
+    async def status(token,pid,vid):
+        return {'video_id':vid,'owner_matches':True,'upload_complete':phase=='publication','published':False}
+    graph.reel_status=status
+    monkeypatch.setattr(ws.manager,'_edit_token',fake_token)
+    epoch=datetime.now(timezone.utc)
+    elapsed=0
+    for attempt,at in enumerate((0,1200,1787)):
+        elapsed=at
+        sch=DirectReelScheduler(ws.manager,ws.assets,graph_factory=lambda:graph,clock=lambda:epoch+timedelta(seconds=elapsed),monotonic=lambda:elapsed)
+        # The third process sees the default (pilot off), but must finish the parked attempt.
+        sch.split_waits=attempt<2
+        sleeping=asyncio.Event()
+        async def wait(seconds):
+            nonlocal elapsed
+            sleeping.set()
+            if attempt<2:
+                await asyncio.Event().wait()
+            else:
+                assert seconds==13
+                elapsed+=seconds
+        sch._wait=wait
+        sch.tick()
+        task=sch.jobs[job['id']]
+        if attempt<2:
+            await asyncio.wait_for(sleeping.wait(),4)
+            await sch.shutdown()
+        else:
+            await asyncio.wait_for(task,4)
+        row=ws.manager.store.reel_job(job['id'])
+        assert row['checkpoint']['meta_wait_started_at'][phase]==epoch.isoformat()
+        assert row['request_id']==job['request_id'] and row['video_id']=='700001'
+    assert elapsed==1800 and row['status']=='needs_review'
+    assert graph.mutations==(['start','upload'] if phase=='processing' else ['start','upload','finish'])
+
+
+async def test_split_can_cancel_during_meta_backoff(runtime,monkeypatch):
+    registry,_,owners=runtime
+    ws=registry.get(owners[15])
+    connect(ws)
+    (job,_),_=make_job(ws)
+    graph=PublishingGraph()
+    async def status(token,pid,vid):
+        return {'video_id':vid,'owner_matches':True,'upload_complete':False,'published':False}
+    graph.reel_status=status
+    monkeypatch.setattr(ws.manager,'_edit_token',fake_token)
+    sch=ws.scheduler
+    sch.graph_factory=lambda:graph
+    sch.split_waits=True
+    sleeping=asyncio.Event()
+    async def wait(seconds):
+        sleeping.set()
+        await asyncio.Event().wait()
+    sch._wait=wait
+    sch.tick()
+    await asyncio.wait_for(sleeping.wait(),4)
+    result=await sch.cancel(job['id'])
+    assert result['status']=='cancelled' and not sch.waiting_meta
+    assert graph.mutations==['start','upload']
+
+
+async def test_split_deadline_includes_wait_for_an_http_permit(runtime):
+    registry,_,owners=runtime
+    ws=registry.get(owners[16])
+    connect(ws)
+    (job,_),_=make_job(ws)
+    sch=ws.scheduler
+    sch.waiting_meta.add(job['id'])
+    sch.poll_slots=asyncio.Semaphore(0)
+    sch.meta_wait_seconds['processing']=.05
+    sch._begin_wait(job['id'],'processing','processing','Fixture')
+    graph=PublishingGraph()
+    async def unexpected(*args):
+        pytest.fail('Expired permit wait must not reach the provider')
+    graph.reel_status=unexpected
+    try:
+        result=await asyncio.wait_for(sch._poll(job['id'],graph,'FixtureOnly',published=False),1)
+        assert result is None and not graph.mutations
+    finally:
+        sch.waiting_meta.discard(job['id'])

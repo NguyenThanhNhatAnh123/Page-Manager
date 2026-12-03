@@ -1,6 +1,8 @@
 """Durable token-only Page Reel schedules, independent of Chrome sessions."""
 import asyncio
 import time
+import json
+import os
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime,timedelta,timezone
 
@@ -27,6 +29,12 @@ class TokenReelScheduler:
         self.capacity=asyncio.Semaphore(2);self.closing=False;self.started=False;self.last_error=None
         self.split_waits=False
         self.waiting_meta=set()
+        self.meta_wait_seconds={
+            'processing':int(os.environ.get('PM_REEL_PROCESSING_WAIT_SECONDS','1800')),
+            'publication':int(os.environ.get('PM_REEL_PUBLICATION_WAIT_SECONDS','1800')),
+        }
+        if min(self.meta_wait_seconds.values())<=0:
+            raise ValueError('Meta wait deadlines must be positive seconds')
         self.poll_slots=asyncio.Semaphore(4)
         self._recover()
         self.approvals=getattr(self.store,'publication_approvals',None)
@@ -143,7 +151,7 @@ class TokenReelScheduler:
                         self.store.reel_update(row['id'],step='approval',message=message)
                     continue
                 if row['page_id'] in self.page_jobs or row['connection_id'] in self.connection_jobs or self.manager._page_lock(row['page_id']).locked() or self.manager._lock(row['connection_id']).locked():
-                    if row['step']!='waiting_page':self.store.reel_update(row['id'],step='waiting_page',message='Đến giờ đăng; đang chờ Page hoặc nguồn token hoàn tất thao tác khác.')
+                    if row['step'] not in ('waiting_page','resume_meta'):self.store.reel_update(row['id'],step='waiting_page',message='Đến giờ đăng; đang chờ Page hoặc nguồn token hoàn tất thao tác khác.')
                     continue
                 try:
                     self._source(row)
@@ -161,7 +169,7 @@ class TokenReelScheduler:
         self.page_jobs[pid]=jid;self.connection_jobs[cid]=jid
         coroutine=None
         try:
-            self.store.reel_update(jid,status='verifying' if verify_only else 'starting',step='verifying' if verify_only else 'starting',
+            self.store.reel_update(jid,status='verifying' if verify_only else 'starting',step='resume_meta' if row.get('step')=='resume_meta' else ('verifying' if verify_only else 'starting'),
                                    message='Đang kiểm tra trạng thái Meta; không gửi lại video hoặc lệnh đăng.' if verify_only else 'Đến giờ đăng; đang xác nhận đúng Page và video đã chọn.',started_at=row.get('started_at') or self._now(),finished_at=None)
             coroutine=self._run(jid,verify_only=verify_only)
             task=asyncio.create_task(coroutine);self.jobs[jid]=task
@@ -177,7 +185,8 @@ class TokenReelScheduler:
             if not completed.cancelled():completed.exception()
         task.add_done_callback(done)
 
-    async def _wait(self):await asyncio.sleep(self.POLL_SECONDS)
+    async def _wait(self,seconds=None):
+        await asyncio.sleep(self.POLL_SECONDS if seconds is None else seconds)
 
     @asynccontextmanager
     async def _meta_wait(self,job_id,split):
@@ -192,28 +201,88 @@ class TokenReelScheduler:
         finally:
             self.waiting_meta.discard(job_id)
 
-    async def _poll(self,job_id,graph,token,*,published):
-        for index in range(self.POLL_ATTEMPTS):
-            async with self.poll_slots if job_id in self.waiting_meta else nullcontext():
+    def _begin_wait(self,job_id,phase,status,message):
+        if job_id not in self.waiting_meta:
+            self.store.reel_update(job_id,status=status,step=status,message=message)
+            return
+        # Save the first clock anchor and the recoverable step in one transaction.
+        # Use the same writer lock as Store.reel_checkpoint to preserve concurrent intents.
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute("SELECT checkpoint FROM reel_jobs WHERE id=? AND archived_at IS NULL AND status NOT IN ('completed','cancelled')",(job_id,)).fetchone()
+            if not row:
+                raise asyncio.CancelledError()
+            cp=json.loads(row['checkpoint'])
+            now=self._now()
+            cp.setdefault('meta_wait_started_at',{}).setdefault(phase,now)
+            db.execute('UPDATE reel_jobs SET checkpoint=?,status=?,step=?,message=?,updated_at=? WHERE id=?',
+                       (json.dumps(cp,separators=(',',':')),status,'meta_'+phase,message,now,job_id))
+
+    async def _probe(self,job_id,graph,token,published):
+        slots=self.poll_slots if job_id in self.waiting_meta else nullcontext()
+        try:
+            async with slots:
                 row=self._guard(job_id,verification=published)
                 data=await graph.reel_status(token,row['page_id'],row['video_id'])
+        finally:
             self._guard(job_id,verification=published)
-            if data.get('video_id')!=row['video_id'] or data.get('failed') or data.get('owner_conflict'):raise AppError('Meta chưa xử lý được video của đúng Page đã chọn. Kiểm tra trạng thái trên Page.','reel_processing_failed',409)
-            if data.get('published') and data.get('owner_matches') and data.get('published_url'):
+        if data.get('video_id')!=row['video_id'] or data.get('failed') or data.get('owner_conflict'):
+            raise AppError('Meta chưa xử lý được video của đúng Page đã chọn. Kiểm tra trạng thái trên Page.','reel_processing_failed',409)
+        if data.get('published') and data.get('owner_matches') and data.get('published_url'):
+            return data
+        # A bound, unpublished upload may omit its owner. Final proof may not.
+        if not published and data.get('upload_complete'):
+            return data
+        return None
+
+    async def _poll(self,job_id,graph,token,*,published):
+        if job_id in self.waiting_meta:
+            return await self._poll_until_deadline(job_id,graph,token,published)
+        for index in range(self.POLL_ATTEMPTS):
+            data=await self._probe(job_id,graph,token,published)
+            if data is not None:
                 return data
-            # An unpublished upload can omit `from`. Its ID is already bound
-            # to the exact Page's acknowledged start and verified Page token.
-            # Explicit foreign ownership still blocks finish; final proof
-            # always requires the exact Page owner.
-            if not published and data.get('upload_complete'):return data
-            if index+1<self.POLL_ATTEMPTS:await self._wait()
+            if index+1<self.POLL_ATTEMPTS:
+                await self._wait()
+        return None
+
+    async def _poll_until_deadline(self,job_id,graph,token,published):
+        phase='publication' if published else 'processing'
+        cp=self.store.reel_job(job_id)['checkpoint']
+        started=datetime.fromisoformat(cp['meta_wait_started_at'][phase])
+        deadline=started+timedelta(seconds=self.meta_wait_seconds[phase])
+        local_end=self.monotonic()+max(0,(deadline-self.clock()).total_seconds())
+        def remaining():
+            return min((deadline-self.clock()).total_seconds(),local_end-self.monotonic())
+
+        delays=(5,10,15,30,60)
+        elapsed=(self.clock()-started).total_seconds()
+        index=sum(elapsed>=t for t in (5,15,30,60))
+        while (budget:=remaining())>0:
+            try:
+                # Include time queued for a GET permit and time in the HTTP request.
+                async with asyncio.timeout(budget):
+                    data=await self._probe(job_id,graph,token,published)
+            except TimeoutError:
+                return None
+            except GraphError as exc:
+                if exc.code not in ('4','17','32','613') and exc.status!='rate_limited':
+                    raise
+                data=None
+                index=len(delays)-1
+            if remaining()<=0:
+                return None
+            if data is not None:
+                return data
+            await self._wait(min(delays[index],remaining()))
+            index=min(index+1,len(delays)-1)
         return None
 
     async def _verify(self,job_id,graph,token):
         row=self.store.reel_job(job_id)
         if not row.get('video_id'):
             self._pause(job_id,'Chưa có mã video từ Meta. Không tạo phiên hoặc gửi lại bước chưa rõ kết quả.');return
-        self.store.reel_update(job_id,status='verifying',step='meta_publication' if job_id in self.waiting_meta else 'verifying',message='Đang kiểm tra trạng thái xuất bản của đúng video; không bấm đăng lại.')
+        self._begin_wait(job_id,'publication','verifying','Đang kiểm tra trạng thái xuất bản của đúng video; không bấm đăng lại.')
         proof=await self._poll(job_id,graph,token,published=True)
         if proof:
             self.store.reel_update(job_id,status='completed',step='completed',message='Meta xác nhận Reel đã xuất bản trên đúng Page.',published_url=proof['published_url'],finished_at=self._now())
@@ -256,7 +325,7 @@ class TokenReelScheduler:
     async def _run(self,job_id,*,verify_only=False):
         initial=self.store.reel_job(job_id)
         try:
-            split=self.split_waits
+            split=self.split_waits or initial['step']=='resume_meta'
             # Capture mode for the entire attempt, including a live pilot toggle.
             async with nullcontext() if split else self._send_slot(initial):
                 row=self.store.reel_job(job_id)
@@ -272,10 +341,11 @@ class TokenReelScheduler:
                         async with self._meta_wait(job_id,split):
                             await self._verify(job_id,graph,token)
                         return
-                    async with self._send_slot(row) if split else nullcontext():
-                        await self._send_video(job_id,graph,token)
+                    if initial['step']!='resume_meta' or not row['checkpoint'].get('upload_ack'):
+                        async with self._send_slot(row) if split else nullcontext():
+                            await self._send_video(job_id,graph,token)
                     async with self._meta_wait(job_id,split):
-                        self.store.reel_update(job_id,status='processing',step='meta_processing' if split else 'processing',message='Đang chờ Meta xác nhận đã nhận đủ video.')
+                        self._begin_wait(job_id,'processing','processing','Đang chờ Meta xác nhận đã nhận đủ video.')
                         ready=await self._poll(job_id,graph,token,published=False)
                         if ready is None:
                             self._pause(job_id,'Meta chưa xác nhận nhận đủ video. Có thể Tiếp tục để kiểm tra; không tải lại video.')
