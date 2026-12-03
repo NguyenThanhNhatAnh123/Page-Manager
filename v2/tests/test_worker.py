@@ -282,7 +282,7 @@ def test_postgres_schedule_idempotency_and_recovery(runtime):
     assert recovered['status']=='needs_review'
     assert recovered['checkpoint']['start_attempted']
     assert not w.scheduler.public(recovered)['can_resume']
-    assert w.manager.store.reel_job_page(search='caption',calendar='2026-11',sort='scheduled_asc')['total']>=1
+    assert w.manager.store.reel_job_page(search='caption',calendar=values['scheduled_at'][:7],sort='scheduled_asc')['total']>=1
 
 
 class Graph:

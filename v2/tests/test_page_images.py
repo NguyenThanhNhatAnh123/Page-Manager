@@ -46,7 +46,7 @@ async def test_valid_upload_has_content_bound_id_no_paths_and_no_meta_calls(cach
     asset = await cache.ingest(stream(raw), mime, len(raw))
     assert asset['id'] == hashlib.sha256(mime.encode() + b'\0' + raw).hexdigest()
     assert cache.load(asset['id']) == (raw, mime)
-    assert set(asset) == {'id', 'mime', 'size', 'expires_at'}
+    assert set(asset) == {'id', 'mime', 'size', 'expires_at', 'pinned'}
     assert cache.list()['items'] == [asset]
     duplicate = await cache.ingest(stream(raw), mime)
     assert duplicate['id'] == asset['id'] and cache.list()['total'] == 1
@@ -213,7 +213,7 @@ async def test_direct_mcp_image_upload_accepts_large_binary_encoding_without_exp
     assert response['result']['isError'] is False
     image = content(response)['image']
     assert image_mcp.workspaces['first'].images.load(image['id']) == (raw, 'image/png')
-    assert set(image) == {'id', 'mime', 'size', 'expires_at'}
+    assert set(image) == {'id', 'mime', 'size', 'expires_at', 'pinned'}
     assert image_mcp.graphs['first'].calls == []
 
 
@@ -381,3 +381,76 @@ async def test_http_image_ingest_accepts_binary_but_never_edits_a_page(image_mcp
         assert (await client.post('/api/page-images', json={'url': 'https://example.test/image.png'})).status_code == 415
         assert (await client.post('/api/page-images', content=b'bad', headers={'Content-Type': 'image/png'})).status_code == 422
     assert image_mcp.graphs['first'].calls == []
+
+
+
+async def test_migrated_image_through_mcp_pin_unpin_expiry_and_isolation(image_mcp, tmp_path, monkeypatch):
+    from scripts.image_storage import transfer, verify_or_cleanup
+    owner = str(uuid4())
+    old, disk = tmp_path / 'legacy', tmp_path / 'images'
+    (old / owner).mkdir(parents=True)
+    disk.mkdir()
+    legacy = PageImageCache(old / owner)
+    raw = image_bytes()
+    original = await legacy.ingest(stream(raw), 'image/png')
+    image_id = original['id']
+    stamp = time.time() - 3 * 86400
+    os.utime(legacy.root / (image_id + '.png'), (stamp, stamp))
+    manifest = transfer(old, disk)
+    assert len(manifest) == 1 and transfer(old, disk) == manifest
+    verify_or_cleanup(old, disk, manifest)
+    verify_or_cleanup(old, disk, manifest, cleanup=True)
+    assert not list(legacy.root.iterdir())
+
+    monkeypatch.setenv('PM_IMAGE_DIR', str(disk))
+    library = PageImageCache(module.image_workspace(owner, old / owner))
+    image_mcp.workspaces['first'].images = library
+    result = content(await call(image_mcp, 'pages_images_list', {}))
+    assert result['total'] == 1 and result['items'][0]['id'] == image_id
+    args = {'image_id': image_id, 'pinned': True}
+    assert 'error' in await call(image_mcp, 'pages_images_set_pin', args, capability='read')
+    assert (await call(image_mcp, 'pages_images_set_pin', args, owner='second'))['result']['isError']
+    guide = content(await call(image_mcp, 'pages_images_upload_info', {}))
+    assert (guide['max_files'], guide['cache_quota_bytes'], guide['cache_ttl_seconds']) == (8000, 10*1024**3, 30*86400)
+    pinned = content(await call(image_mcp, 'pages_images_set_pin', args))['image']
+    assert pinned['pinned'] and pinned['expires_at'] is None and pinned['id'] == image_id
+    clock = [time.time() + 60 * 86400]
+    library = PageImageCache(disk / owner, clock=lambda: clock[0])
+    image_mcp.workspaces['first'].images = library
+    library.sweep()
+    duplicate = content(await call(image_mcp, 'pages_images_upload', {
+        'mime': 'image/png', 'image_base64': base64.b64encode(raw).decode()}))['image']
+    assert duplicate == pinned
+    assert library.load(image_id) == (raw, 'image/png')
+    monkeypatch.setattr(module, 'MAX_CACHE_FILES', 1)
+    with pytest.raises(AppError, match='Hạn mức'):
+        await library.ingest(stream(image_bytes(color='blue')), 'image/png')
+    monkeypatch.setattr(module, 'MAX_CACHE_FILES', 8000)
+    monkeypatch.setattr(module, 'MAX_CACHE_BYTES', len(raw))
+    with pytest.raises(AppError, match='Hạn mức'):
+        await library.ingest(stream(image_bytes(color='blue')), 'image/png')
+    args['pinned'] = False
+    unpinned = content(await call(image_mcp, 'pages_images_set_pin', args))['image']
+    clock[0] += 29 * 86400
+    assert content(await call(image_mcp, 'pages_images_set_pin', args))['image'] == unpinned
+    assert library.load(image_id) == (raw, 'image/png')
+    clock[0] += 86401
+    library.sweep()
+    assert content(await call(image_mcp, 'pages_images_list', {}))['total'] == 0
+    assert not list(library.root.iterdir())
+    assert not image_mcp.graphs['first'].calls
+
+
+async def test_image_migration_refuses_corrupt_destination_before_source_cleanup(tmp_path):
+    from scripts.image_storage import transfer, verify_or_cleanup
+    owner = str(uuid4())
+    old, disk = tmp_path / 'legacy', tmp_path / 'images'
+    (old / owner).mkdir(parents=True)
+    disk.mkdir()
+    cache = PageImageCache(old / owner)
+    image = await cache.ingest(stream(image_bytes()), 'image/png')
+    manifest = transfer(old, disk)
+    (disk / next(iter(manifest))).write_bytes(b'changed')
+    with pytest.raises(ValueError, match='ID'):
+        verify_or_cleanup(old, disk, manifest, cleanup=True)
+    assert cache.load(image['id'])[0] == image_bytes()
