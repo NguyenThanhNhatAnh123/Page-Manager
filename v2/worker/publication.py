@@ -8,6 +8,8 @@ from uuid import UUID
 
 from page_manager.reel_inputs import TokenReelInput
 from page_manager.reel_scheduler import TokenReelScheduler
+from page_manager.reel_graph import ReelGraphClient
+from page_manager.reel_telemetry import ReelTelemetry
 
 
 PUBLICATION_POLICY = {
@@ -89,6 +91,14 @@ class DirectReelScheduler(TokenReelScheduler):
     Legacy review tables may remain as history in an upgraded v2 namespace.
     Neither their settings nor queued review tickets control v2 publication.
     """
+    telemetry_owner=None
+
+    def _graph_for_job(self,row):
+        graph=super()._graph_for_job(row)
+        if self.telemetry_owner and isinstance(graph,ReelGraphClient):
+            graph.telemetry=ReelTelemetry(self.telemetry_owner,row['request_id'])
+        return graph
+
     def _recover(self):
         # Only reattach waits explicitly parked by this scheduler. Other interrupted
         # writes retain the conservative recovery rules, including a lost start ACK.

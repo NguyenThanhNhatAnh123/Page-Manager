@@ -329,6 +329,9 @@ class TokenReelScheduler:
         self._guard(job_id,verification=True)
         return True
 
+    def _graph_for_job(self,row):
+        return self.graph_factory()
+
     async def _run(self,job_id,*,verify_only=False):
         initial=self.store.reel_job(job_id)
         try:
@@ -338,7 +341,7 @@ class TokenReelScheduler:
                 row=self.store.reel_job(job_id)
                 read_only=verify_only or self._read_only(row)
                 row=self._guard(job_id,verification=read_only)
-                async with self.graph_factory() as graph:
+                async with self._graph_for_job(row) as graph:
                     async with self.poll_slots if split else nullcontext():
                         token,_=await self.manager._edit_token(graph,row['page_id'],self._source(row))
                     row=self._guard(job_id,verification=read_only)

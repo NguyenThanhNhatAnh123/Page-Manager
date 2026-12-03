@@ -75,6 +75,7 @@ class Workspace:
         self.manager.capacity=registry.read_slots
         self.assets=VideoLibrary(video_workspace(self.owner,self.root),self.manager.store)
         self.scheduler=DirectReelScheduler(self.manager,self.assets)
+        self.scheduler.telemetry_owner=self.owner
         self.scheduler.poll_slots=registry.reel_poll_slots
         self.scheduler.capacity=registry.publish_slots
         self.analytics=Analytics(self.manager,registry.analytics_slots)

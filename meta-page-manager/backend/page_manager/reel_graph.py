@@ -23,8 +23,17 @@ class ReelGraphClient(GraphClient):
         super().__init__(version,transport=transport)
         # Optional local diagnostic sink. It never receives tokens, headers,
         # raw responses, raw URLs/queries or exception messages, and cannot retry.
+        self.telemetry=None
         self.mutation_observer=mutation_observer
         self._upload_versions={}
+
+    async def get(self,path,token,params=None):
+        try:
+            return await super().get(path,token,params)
+        except GraphError as error:
+            if self.telemetry:
+                self.telemetry.rate_limit('get',error)
+            raise
 
     @staticmethod
     def _diagnostic_type(value):
@@ -108,6 +117,8 @@ class ReelGraphClient(GraphClient):
             raise
         try:
             phase='before_dispatch'
+            if self.telemetry:
+                options['extensions']={'trace': self.telemetry.trace_post(operation)}
             context=self.client.stream('POST',url,headers=headers,**options)
             phase='awaiting_response'
             async with context as response:
@@ -132,6 +143,8 @@ class ReelGraphClient(GraphClient):
                     raise GraphError(error_status,code)
                 return body
         except GraphError as error:
+            if self.telemetry:
+                self.telemetry.rate_limit(operation,error)
             self._observe_mutation(operation,phase,http_status=status,body=body,error=error)
             raise
         except Exception as error:
