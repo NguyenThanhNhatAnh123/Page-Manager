@@ -18,8 +18,8 @@ class ReelTelemetry:
         logging.getLogger('uvicorn.error').info('reel_http %s', json.dumps(record, separators=(',', ':')))
 
     def rate_limit(self, operation, error):
-        if error.code in ('4', '17', '32', '613'):
-            self._record('rate_limit', operation, error.code)
+        if error.status == 'rate_limited':
+            self._record('rate_limit', operation, error.code if error.code is not None else 429)
 
     def trace_post(self, operation):
         async def trace(name, info):

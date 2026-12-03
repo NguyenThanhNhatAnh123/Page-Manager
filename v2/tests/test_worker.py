@@ -60,6 +60,26 @@ async def test_concurrent_login_sync_is_bounded_and_all_owners_finish(monkeypatc
         await asyncio.gather(*tasks,return_exceptions=True)
 
 
+async def test_regular_sync_can_recover_rate_limited_connection_with_due_jobs(monkeypatch):
+    from worker.app import Registry
+    registry=Registry()
+    calls=[]
+    async def sync(cid):calls.append(cid)
+    async def refresh():return {'refreshed':0,'unavailable':0}
+    connections=[{'id':1,'connected':True,'status':'working'},
+                 {'id':2,'connected':True,'status':'rate_limited'},
+                 {'id':3,'connected':False,'status':'rate_limited'}]
+    workspace=SimpleNamespace(owner=str(uuid4()),sync_lock=asyncio.Lock(),
+        manager=SimpleNamespace(connections=lambda **kw:{'items':connections},sync=sync),
+        analytics=SimpleNamespace(refresh=refresh))
+    monkeypatch.setattr(registry,'_claim_sync',lambda *_:True)
+    monkeypatch.setattr(registry,'_imminent_job',lambda *_:True)
+    monkeypatch.setattr(registry,'_finish_sync',lambda *_:None)
+    monkeypatch.setattr(registry,'_fail_sync',lambda *_:pytest.fail('Unexpected sync failure'))
+    await registry._sync(workspace,None)
+    assert calls==[2]
+
+
 async def test_registry_heartbeat_advances_between_slow_owner_ticks(monkeypatch):
     from worker import app as module
     registry=module.Registry();clock=[100.];ages=[];seen=[]

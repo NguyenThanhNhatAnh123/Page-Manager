@@ -26,7 +26,7 @@ def summarize(files, since, until):
                     op = rec['operation']
                     if rec['event'] == 'post_sent' and op in ('start', 'upload', 'finish'):
                         posts[owner, request][op] += 1
-                    elif rec['event'] == 'rate_limit' and rec.get('code') in (4, 17, 32, 613):
+                    elif rec['event'] == 'rate_limit' and type(rec.get('code')) is int and rec['code'] >= 0:
                         limits[owner][rec['code']] += 1
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue

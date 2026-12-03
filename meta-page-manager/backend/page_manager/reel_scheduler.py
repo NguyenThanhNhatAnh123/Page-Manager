@@ -269,7 +269,7 @@ class TokenReelScheduler:
                 try:
                     data=await self._probe(job_id,graph,token,published)
                 except GraphError as exc:
-                    if exc.code not in ('4','17','32','613') and exc.status!='rate_limited':
+                    if exc.status!='rate_limited':
                         raise
                     data=None
                     index=len(delays)-1

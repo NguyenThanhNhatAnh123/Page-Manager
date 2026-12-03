@@ -123,21 +123,22 @@ class ReelGraphClient(GraphClient):
             phase='awaiting_response'
             async with context as response:
                 status=response.status_code;phase='reading_response'
+                uncertain_status=graph_error_status(None,status) if status==429 else 'error'
                 raw=bytearray()
                 async for chunk in response.aiter_bytes():
                     raw.extend(chunk)
-                    if len(raw)>MAX_RESPONSE_BYTES:raise GraphMutationUncertain()
+                    if len(raw)>MAX_RESPONSE_BYTES:raise GraphMutationUncertain(uncertain_status)
                 phase='parse_response'
                 try:body=json.loads(raw)
                 except (ValueError,TypeError) as error:
                     self._observe_mutation(operation,phase,http_status=status,error=error)
-                    raise GraphMutationUncertain() from None
-                if not isinstance(body,dict):raise GraphMutationUncertain()
+                    raise GraphMutationUncertain(uncertain_status) from None
+                if not isinstance(body,dict):raise GraphMutationUncertain(uncertain_status)
                 phase='response_parsed'
                 self._observe_mutation(operation,phase,http_status=status,body=body)
                 error=body.get('error')
                 if error or not 200<=response.status_code<300:
-                    if not isinstance(error,dict):raise GraphMutationUncertain()
+                    if not isinstance(error,dict):raise GraphMutationUncertain(uncertain_status)
                     code=error.get('code')
                     error_status=graph_error_status(error,response.status_code)
                     raise GraphError(error_status,code)

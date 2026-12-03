@@ -19,7 +19,8 @@ from scripts.reel_http_report import summarize
 
 
 @pytest.mark.asyncio
-async def test_wire_posts_count_even_when_response_is_lost_and_never_log_request_contents(caplog,tmp_path):
+@pytest.mark.parametrize('provider_code',[613,80001,80004,None])
+async def test_wire_posts_count_even_when_response_is_lost_and_never_log_request_contents(caplog,tmp_path,provider_code):
     caplog.set_level(logging.INFO,logger='uvicorn.error')
     owner, request = str(uuid4()), str(uuid4())
     accepted = []
@@ -28,7 +29,7 @@ async def test_wire_posts_count_even_when_response_is_lost_and_never_log_request
             head = await reader.readuntil(b'\r\n\r\n')
             accepted.append(head.split(b' ',1)[0])
             if len(accepted)==1:
-                raw=b'{"error":{"code":613}}'
+                raw=json.dumps({'error':{'code':provider_code}}).encode() if provider_code else b''
                 writer.write(b'HTTP/1.1 429 Rate Limited\r\nConnection: close\r\nContent-Length: '+str(len(raw)).encode()+b'\r\n\r\n'+raw)
                 await writer.drain()
         finally:
@@ -40,7 +41,9 @@ async def test_wire_posts_count_even_when_response_is_lost_and_never_log_request
         graph.telemetry=ReelTelemetry(owner,request)
         with pytest.raises(GraphError) as limited:
             await graph._post(url,'fixture-secret',fields={'upload_phase':'finish','description':'private-caption'})
-        assert limited.value.code=='613'
+        assert limited.value.status=='rate_limited'
+        assert limited.value.code==(str(provider_code) if provider_code else None)
+        if provider_code is None:assert isinstance(limited.value,GraphMutationUncertain)
         with pytest.raises(GraphMutationUncertain):
             await graph._post(url,'fixture-secret',fields={'upload_phase':'finish'})
     assert accepted==[b'POST',b'POST']
@@ -50,18 +53,27 @@ async def test_wire_posts_count_even_when_response_is_lost_and_never_log_request
     log=tmp_path/'runtime.log';log.write_text('\n'.join(lines),encoding='utf-8')
     now=datetime.now(timezone.utc)
     result=summarize([log],now-timedelta(minutes=1),now+timedelta(seconds=1))
-    assert result['rate_limits']=={owner:{613:1}}
+    assert result['rate_limits']=={owner:{provider_code or 429:1}}
     assert result['posts']==[dict(workspace=owner,request_id=request,counts={'finish':2},repeated_phase=True)]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('code',[4,17,32,613,190])
-async def test_get_counts_only_provider_limit_codes(caplog,code):
+@pytest.mark.parametrize('code',[4,17,32,613,80001,80004,None,190])
+async def test_get_counts_only_provider_limit_codes(caplog,tmp_path,code):
     caplog.set_level(logging.INFO,logger='uvicorn.error')
-    async def handle(request):return httpx.Response(400,json={'error':{'code':code,'message':'private-error'}})
+    async def handle(request):
+        if code is None:return httpx.Response(429,text='private-error')
+        return httpx.Response(400,json={'error':{'code':code,'message':'private-error'}})
     async with ReelGraphClient(transport=httpx.MockTransport(handle)) as graph:
         graph.telemetry=ReelTelemetry(str(uuid4()),str(uuid4()))
         with pytest.raises(GraphError):
             await graph.reel_status('fixture-secret','77','88')
     events=[json.loads(r.getMessage().partition('reel_http ')[2]) for r in caplog.records if r.getMessage().startswith('reel_http ')]
-    assert [(e['event'],e['operation'],e['code']) for e in events]==([] if code==190 else [('rate_limit','get',code)])
+    bucket=code if code is not None else 429
+    assert [(e['event'],e['operation'],e['code']) for e in events]==([] if code==190 else [('rate_limit','get',bucket)])
+    lines=[r.getMessage() for r in caplog.records if r.getMessage().startswith('reel_http ')]
+    assert all(secret not in line for line in lines for secret in ('fixture-secret','private-error','https://'))
+    log=tmp_path/'runtime.log';log.write_text('\n'.join(lines),encoding='utf-8')
+    now=datetime.now(timezone.utc)
+    summary=summarize([log],now-timedelta(minutes=1),now+timedelta(seconds=1))
+    assert summary['rate_limits']==({} if code==190 else {events[0]['workspace']:{bucket:1}})

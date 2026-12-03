@@ -267,3 +267,26 @@ def test_canonical_metadata_uses_operation_start_freshness_across_all_sources(fi
         page=manager.pages(timezone='UTC')['items'][0]
         assert len(page['connections'])==2 and len(manager.pages(timezone='UTC')['items'])==1
     finally:old.close()
+
+
+def test_page_limit_keeps_credentials_and_recovers_on_next_sync(fixture):
+    from page_manager.graph import graph_error_status
+    manager,graph=fixture
+    cid=connection(manager)['id']
+    graph.catalogs[TOKEN1]=[catalog('555')]
+    immediate(manager.sync(cid))
+    before=manager.store.connection(cid)
+    graph.catalogs[TOKEN1]=[]
+    graph.complete=False
+    graph.failure=GraphError(graph_error_status({'code':80001},400),80001)
+    immediate(manager.sync(cid))
+    limited=manager.store.connection(cid)
+    assert limited['connected'] and limited['status']=='rate_limited'
+    assert limited['encrypted_token']==before['encrypted_token']
+    assert manager.store.source('555',cid)['id']==cid
+    graph.complete=True
+    graph.failure=None
+    graph.catalogs[TOKEN1]=[catalog('555')]
+    immediate(manager.sync(cid))
+    current=manager.store.connection(cid)
+    assert current['status']=='working' and current['token_revision']==before['token_revision']

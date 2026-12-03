@@ -20,15 +20,16 @@ def graph_error_status(error,http_status):
     message=error.get('message') if isinstance(error,dict) else None
     if type(code) is int and code==200 and isinstance(message,str) and message.strip().rstrip('.').casefold()=='api access blocked':
         return 'api_access_blocked'
+    if code in (4,17,32,613,80001,80004):return 'rate_limited'
     return ('invalid' if code in (102,190) or http_status==401
             else 'permission_limited' if code in (10,200,283) or http_status==403
-            else 'rate_limited' if code in (4,17,32,613,80004) or http_status==429
+            else 'rate_limited' if http_status==429
             else 'error')
 
 
 class GraphError(ValueError):
     def __init__(self,status='error',code=None):
-        self.status=status;self.code=str(code) if isinstance(code,int) else None
+        self.status=status;self.code=str(code) if type(code) is int else None
         messages={'invalid':'Token không hợp lệ, hết hạn hoặc đã bị thu hồi.','permission_limited':'Token chưa có quyền đọc dữ liệu được yêu cầu.',
                   'api_access_blocked':'Meta đang chặn quyền truy cập API của ứng dụng. Kiểm tra trạng thái ứng dụng trong Meta for Developers.',
                   'rate_limited':'Meta đang giới hạn lượt gọi. Hãy thử lại sau.','error':'Chưa đọc được dữ liệu Meta. Kiểm tra kết nối rồi thử lại.'}
@@ -38,7 +39,7 @@ class GraphError(ValueError):
 class GraphMutationUncertain(GraphError):
     """The request may have reached Meta; the caller must not replay it."""
 
-    def __init__(self):super().__init__('error')
+    def __init__(self,status='error'):super().__init__(status)
 
 
 class GraphClient:
@@ -59,13 +60,15 @@ class GraphClient:
         if any(key in query for key in ('access_token','input_token')):raise GraphError()
         try:
             async with self.client.stream('GET',f'https://graph.facebook.com/{self.version}/{path}',params=query,headers={'Authorization':'Bearer '+token,'Accept':'application/json'}) as response:
+                malformed_status=graph_error_status(None,429) if response.status_code==429 else 'error'
                 raw=bytearray()
                 async for chunk in response.aiter_bytes():
                     raw.extend(chunk)
-                    if len(raw)>MAX_RESPONSE_BYTES:raise GraphError()
+                    if len(raw)>MAX_RESPONSE_BYTES:raise GraphError(malformed_status)
                 try:body=json.loads(raw)
-                except (ValueError,TypeError):raise GraphError() from None
-                if not isinstance(body,dict):raise GraphError()
+                except (ValueError,TypeError):body=None
+                if not isinstance(body,dict):
+                    raise GraphError(malformed_status)
                 error=body.get('error')
                 if error or not 200<=response.status_code<300:
                     code=error.get('code') if isinstance(error,dict) else None

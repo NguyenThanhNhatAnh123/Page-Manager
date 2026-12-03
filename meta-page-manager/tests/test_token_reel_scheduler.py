@@ -478,23 +478,24 @@ def test_split_meta_deadlines_and_poll_frequency(fixture,phase,ready_after,expec
         assert datetime.fromisoformat(anchors['publication'])>=datetime.fromisoformat(anchors['processing'])
 
 
-@pytest.mark.parametrize('code',[4,17,32,613])
+@pytest.mark.parametrize('code',[4,17,32,613,80001,80004,None])
 def test_split_status_rate_limit_backs_off_and_keeps_the_same_video(fixture,code):
     scheduler,manager,_,graph,job=fixture
     scheduler.split_waits=True
     original=graph.reel_status
-    throttled=False
+    from page_manager.graph import graph_error_status
+    throttles_left=2
     delays=[]
     async def status(*args):
-        nonlocal throttled
-        if not throttled:
-            throttled=True
-            raise GraphError('rate_limited',code)
+        nonlocal throttles_left
+        if throttles_left:
+            throttles_left-=1
+            raise GraphError(graph_error_status({'code':code},400 if code else 429),code)
         return await original(*args)
     async def wait(seconds):delays.append(seconds)
     graph.reel_status=status
     scheduler._wait=wait
     immediate(scheduler._run(job['id']))
-    assert delays==[60]
+    assert delays==[60,60]
     assert manager.store.reel_job(job['id'])['status']=='completed'
     assert [c[0] for c in mutations(graph)]==['start','upload','finish']

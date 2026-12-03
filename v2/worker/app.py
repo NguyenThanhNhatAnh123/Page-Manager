@@ -137,8 +137,9 @@ class Registry:
                 connections=(await asyncio.to_thread(workspace.manager.connections,limit=100))['items']
                 for connection in connections:
                     if connection['connected']:
-                        imminent=await asyncio.to_thread(self._imminent_job,workspace,connection['id'])
-                        if not imminent:
+                        # A regular requested sync may restore a throttled source even
+                        # with overdue jobs. Publication never retries a write here.
+                        if connection.get('status')=='rate_limited' or not await asyncio.to_thread(self._imminent_job,workspace,connection['id']):
                             with suppress(AppError):await workspace.manager.sync(connection['id'])
                 result=await workspace.analytics.refresh()
             await asyncio.to_thread(self._finish_sync,owner,requested_at,result)
