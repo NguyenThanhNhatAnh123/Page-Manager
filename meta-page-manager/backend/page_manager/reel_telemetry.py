@@ -12,15 +12,27 @@ class ReelTelemetry:
         self.owner = str(UUID(owner))
         self.request_id = str(UUID(request_id))
 
-    def _record(self, event, operation, code=None, milliseconds=None):
+    def _record(self, event, operation, code=None, milliseconds=None, *, outcome=None, http_status=None):
         record = {'event': event, 'workspace': self.owner, 'request_id': self.request_id,
                   'operation': operation, 'utc': datetime.now(timezone.utc).isoformat()}
         record['publish_slots'] = self.publish_slots
         if milliseconds is not None:
             record['milliseconds'] = round(milliseconds, 3)
+        if outcome is not None:
+            record['outcome'] = outcome
+        if http_status is not None:
+            record['http_status'] = http_status
         if code is not None:
             record['code'] = int(code)
         logging.getLogger('uvicorn.error').info('reel_http %s', json.dumps(record, separators=(',', ':')))
+
+    def publication_probe(self, outcome, error=None):
+        allowed = {'rate_limited','server_error','provider_transient','timeout','network','get_error','video_id_mismatch',
+                   'owner_conflict','provider_failed','published','pending'}
+        if outcome not in allowed:
+            raise ValueError('Unknown publication probe outcome')
+        self._record('publication_probe', 'get', code=error.code if error else None,
+                     outcome=outcome, http_status=error.http_status if error else None)
 
     def send_wait(self, milliseconds):
         self._record('send_wait', 'acquire', milliseconds=milliseconds)

@@ -208,7 +208,7 @@ class ReelGraphClient(GraphClient):
     async def reel_status(self,token,page_id,video_id):
         _id(page_id);_id(video_id)
         body=await self.get(video_id,token,{'fields':'id,from,status,published,permalink_url'})
-        if body.get('id')!=video_id:raise GraphError()
+        if body.get('id')!=video_id:raise GraphError(reason='video_id_mismatch')
         status=body.get('status') if isinstance(body.get('status'),dict) else {}
         def phase(name):
             value=status.get(name)
@@ -234,13 +234,14 @@ class ReelGraphClient(GraphClient):
                     match=re.fullmatch(r'/([A-Za-z0-9_.-]+)/videos/([0-9]+)/?',parsed.path)
                     if match and match[2]==video_id:permalink='https://www.facebook.com/reel/'+video_id
         except (ValueError,TypeError):pass
+        provider_permalink=bool(permalink)
         # Meta may omit the optional permalink even after publishing. Build a
         # canonical link only from explicit publication proof, never to repair
         # a nonempty foreign, invalid or conflicting provider URL.
         if (body.get('permalink_url') in (None,'') and body.get('published') is True and owner_matches
                 and not failed and publishing.get('status')=='complete' and upload_complete and processing_complete):
             permalink='https://www.facebook.com/reel/'+video_id
-        return {'video_id':video_id,'owner_matches':owner_matches,'owner_conflict':owner_known and not owner_matches,'upload_complete':upload_complete,
+        return {'video_id':video_id,'publish_time':publishing.get('publish_time'),'provider_permalink':provider_permalink,'explicitly_published':body.get('published') is True,'owner_matches':owner_matches,'owner_conflict':owner_known and not owner_matches,'upload_complete':upload_complete,
                 'processing_complete':processing_complete,
                 'published':not failed and publishing.get('status')=='complete' and owner_matches,
                 'failed':bool(failed),'published_url':permalink if owner_matches else None}
