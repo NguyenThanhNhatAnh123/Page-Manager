@@ -9,6 +9,7 @@ from datetime import datetime,timedelta,timezone
 from .errors import AppError
 from .graph import GraphError,GraphMutationUncertain
 from .reel_graph import ReelGraphClient
+from .reel_telemetry import ReelTelemetry
 from .publication_approvals import token_binding
 
 
@@ -18,7 +19,25 @@ PAUSED={'needs_user','needs_review'}
 RESUMING={'resume_meta','resume_manual'}
 
 
+class ReelSlots(asyncio.BoundedSemaphore):
+    def __init__(self, limit):
+        super().__init__(limit)
+        self.limit = limit
+        self.in_use = 0
+
+    async def acquire(self):
+        await super().acquire()
+        self.in_use += 1
+        return True
+
+    def release(self):
+        super().release()
+        self.in_use -= 1
+
+
 class TokenReelScheduler:
+    telemetry_owner = None
+    OWNER_SEND_LIMIT = 2
     POLL_ATTEMPTS=60
     POLL_SECONDS=5
 
@@ -27,7 +46,9 @@ class TokenReelScheduler:
         self.graph_factory=graph_factory or (lambda:ReelGraphClient(manager.version))
         self.clock=clock or (lambda:datetime.now(timezone.utc))
         self.jobs={};self.page_jobs={};self.connection_jobs={};self.cancelling=set()
-        self.capacity=asyncio.Semaphore(2);self.closing=False;self.started=False;self.last_error=None
+        self.owner_send_slots = asyncio.BoundedSemaphore(self.OWNER_SEND_LIMIT)
+        self.capacity = ReelSlots(self.OWNER_SEND_LIMIT)
+        self.closing=False;self.started=False;self.last_error=None
         self.split_waits=False
         self.waiting_meta=set()
         self.meta_wait_seconds={
@@ -36,7 +57,7 @@ class TokenReelScheduler:
         }
         if min(self.meta_wait_seconds.values())<=0:
             raise ValueError('Meta wait deadlines must be positive seconds')
-        self.poll_slots=asyncio.Semaphore(4)
+        self.poll_slots=ReelSlots(4)
         self._recover()
         self.approvals=getattr(self.store,'publication_approvals',None)
         self._approval_cursor=0
@@ -49,13 +70,19 @@ class TokenReelScheduler:
     def _has_room(self):
         if self.split_waits:
             # At most two send contenders per owner; parked jobs have their own bound.
-            return len(self.jobs) < 12 and len(self.jobs.keys() - self.waiting_meta) < 2
-        return len(self.jobs) < 2
+            return len(self.jobs) < 12 and len(self.jobs.keys() - self.waiting_meta) < self.OWNER_SEND_LIMIT
+        return len(self.jobs) < self.OWNER_SEND_LIMIT
 
     @asynccontextmanager
     async def _send_slot(self,row):
-        async with self.manager._page_lock(row['page_id']), self.manager._lock(row['connection_id']), self.capacity:
-            yield
+        async with self.manager._page_lock(row['page_id']), self.manager._lock(row['connection_id']), self.owner_send_slots:
+            # Measure only contention for the worker-wide permit, including a split finish.
+            started = time.perf_counter_ns()
+            async with self.capacity:
+                elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
+                if self.telemetry_owner:
+                    self._job_telemetry(row).send_wait(elapsed_ms)
+                yield
 
     def _due(self):
         return self.store.reel_due(self._now())
@@ -329,8 +356,14 @@ class TokenReelScheduler:
         self._guard(job_id,verification=True)
         return True
 
+    def _job_telemetry(self, row):
+        return ReelTelemetry(self.telemetry_owner, row['request_id'], self.capacity.limit)
+
     def _graph_for_job(self,row):
-        return self.graph_factory()
+        graph = self.graph_factory()
+        if self.telemetry_owner and isinstance(graph, ReelGraphClient):
+            graph.telemetry = self._job_telemetry(row)
+        return graph
 
     async def _run(self,job_id,*,verify_only=False):
         initial=self.store.reel_job(job_id)

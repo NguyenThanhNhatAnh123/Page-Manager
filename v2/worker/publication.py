@@ -7,9 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 from page_manager.reel_inputs import TokenReelInput
-from page_manager.reel_scheduler import TokenReelScheduler
-from page_manager.reel_graph import ReelGraphClient
-from page_manager.reel_telemetry import ReelTelemetry
+from page_manager.reel_scheduler import ReelSlots, TokenReelScheduler
 
 
 PUBLICATION_POLICY = {
@@ -18,6 +16,16 @@ PUBLICATION_POLICY = {
     'telegram_approval': False,
     'repeat_confirmation_required': False,
 }
+
+
+def configured_slots(name, default, maximum):
+    raw = os.environ.get(name, str(default))
+    digits = raw.lstrip('0')
+    if digits.isascii() and digits.isdecimal() and len(digits) <= len(str(maximum)):
+        value = int(digits)
+        if 1 <= value <= maximum:
+            return ReelSlots(value)
+    raise ValueError(f'{name} must be an integer from 1 to {maximum}')
 
 
 def dev_read_only():
@@ -91,14 +99,6 @@ class DirectReelScheduler(TokenReelScheduler):
     Legacy review tables may remain as history in an upgraded v2 namespace.
     Neither their settings nor queued review tickets control v2 publication.
     """
-    telemetry_owner=None
-
-    def _graph_for_job(self,row):
-        graph=super()._graph_for_job(row)
-        if self.telemetry_owner and isinstance(graph,ReelGraphClient):
-            graph.telemetry=ReelTelemetry(self.telemetry_owner,row['request_id'])
-        return graph
-
     def _recover(self):
         # Only reattach waits explicitly parked by this scheduler. Other interrupted
         # writes retain the conservative recovery rules, including a lost start ACK.
@@ -144,6 +144,8 @@ class DirectReelScheduler(TokenReelScheduler):
 
     def status(self):
         values=super().status() | {'publication_policy': publication_policy(), 'split_meta_wait': self.split_waits, 'waiting_meta_count': len(self.waiting_meta)}
+        values.update(publish_slots=self.capacity.limit, publish_slots_in_use=self.capacity.in_use,
+                      reel_poll_slots=self.poll_slots.limit, reel_poll_slots_in_use=self.poll_slots.in_use)
         if dev_read_only():values.update(scheduler_running=False,scheduler_healthy=True,active_count=0,publication_disabled=True)
         return values
 

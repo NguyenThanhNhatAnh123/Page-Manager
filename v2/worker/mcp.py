@@ -148,7 +148,7 @@ def install(app,workspace_for,create_reel,reel_action):
                 elif name=='pages_events':data={'items':store.events(limit,offset),'total':store.event_count()}
                 elif name=='pages_reels_config':
                     from page_manager.reel_assets import MAX_VIDEO_BYTES
-                    data=workspace.scheduler.status()|{'max_video_bytes':MAX_VIDEO_BYTES,'max_parallel':2,'global_max_parallel':4,'default_timezone':'America/Los_Angeles','retention_days':workspace.assets.days,'protect_pending_jobs':True}
+                    data=workspace.scheduler.status()|{'max_video_bytes':MAX_VIDEO_BYTES,'max_parallel':workspace.scheduler.OWNER_SEND_LIMIT,'global_max_parallel':workspace.scheduler.capacity.limit,'default_timezone':'America/Los_Angeles','retention_days':workspace.assets.days,'protect_pending_jobs':True}
                 elif name=='pages_reels_assets':
                     data=workspace.assets.page(limit,offset,search)
                 elif name=='pages_reels_list':

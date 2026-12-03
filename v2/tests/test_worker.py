@@ -969,3 +969,78 @@ async def test_new_pages_default_not_updated_and_filter_before_pagination(runtim
         assert (await client.get('/api/pages?information_status=bad',headers=headers)).status_code==422
         foreign={**headers,'x-pm-workspace':owners[14]}
         assert (await client.get('/api/pages?search=Information%20fixture&information_status=not_updated',headers=foreign)).json()['total']==0
+
+
+@pytest.mark.parametrize('name,maximum', [('PM_PUBLISH_SLOTS', 20), ('PM_REEL_POLL_SLOTS', 30)])
+@pytest.mark.parametrize('value', ['', '0', '-1', '1.5', 'six', ' 6', 'over'])
+def test_invalid_reel_concurrency_stops_worker_initialization(monkeypatch, name, maximum, value):
+    from worker.app import Registry
+    monkeypatch.setenv(name, str(maximum + 1) if value == 'over' else value)
+    with pytest.raises(ValueError, match=rf'{name} must be an integer from 1 to {maximum}'):
+        Registry()
+
+
+@pytest.mark.parametrize('send,poll', [(None, None), (1, 1), (6, 8), (8, 10), (20, 30)])
+def test_registry_configures_reel_semaphores(monkeypatch, send, poll):
+    from worker.app import Registry
+    for name, value in [('PM_PUBLISH_SLOTS', send), ('PM_REEL_POLL_SLOTS', poll)]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, str(value))
+    registry = Registry()
+    assert (registry.publish_slots.limit, registry.reel_poll_slots.limit) == (send or 4, poll or 6)
+
+
+@pytest.mark.parametrize('send,poll', [(6, 8), (8, 10)])
+async def test_live_shared_permits_account_limits_and_config_routes(runtime, monkeypatch, caplog, send, poll):
+    import logging
+    from worker import app as module
+    _, app, owners = runtime
+    monkeypatch.setenv('PM_PUBLISH_SLOTS', str(send))
+    monkeypatch.setenv('PM_REEL_POLL_SLOTS', str(poll))
+    registry = module.Registry()
+    monkeypatch.setattr(module, 'registry', registry)
+    schedulers = [registry.get(owner).scheduler for owner in owners[:send // 2 + 1]]
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    holders = [0] * len(schedulers)
+    peaks = holders.copy()
+    caplog.set_level(logging.INFO, logger='uvicorn.error')
+
+    async def contend(index, source):
+        scheduler = schedulers[index]
+        row = dict(page_id=f'{index}-{source}', connection_id=source, request_id=str(uuid4()),
+                   caption='private-caption', token='private-token')
+        async with scheduler._send_slot(row):
+            holders[index] += 1
+            peaks[index] = max(peaks[index], holders[index])
+            if sum(holders) == send:
+                ready.set()
+            try:
+                await release.wait()
+            finally:
+                holders[index] -= 1
+
+    tasks = [asyncio.create_task(contend(i, source)) for i in range(len(schedulers)) for source in range(4)]
+    headers = {'x-pm-internal': os.environ['PM_INTERNAL_KEY'], 'x-pm-workspace': owners[0]}
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=3)
+        async with registry.reel_poll_slots, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = await client.get('/api/reels/config', headers=headers)
+            assert result.status_code == 200
+            config = result.json()
+            assert config['max_parallel'] == config['publish_slots'] == config['publish_slots_in_use'] == send
+            assert (config['reel_poll_slots'], config['reel_poll_slots_in_use']) == (poll, 1)
+            response = await client.post('/mcp', headers=headers, json={'jsonrpc':'2.0', 'id':1, 'method':'tools/call',
+                'params':{'name':'pages_reels_config', 'arguments':{}}})
+            mcp = json.loads(response.json()['result']['content'][0]['text'])
+            assert (mcp['max_parallel'], mcp['global_max_parallel']) == (2, send)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert max(peaks) == 2 and all(1 <= peak <= 2 for peak in peaks)
+    assert registry.publish_slots.in_use == registry.reel_poll_slots.in_use == 0
+    lines = [record.getMessage() for record in caplog.records if 'reel_http ' in record.getMessage()]
+    assert len(lines) == len(tasks)
+    assert all('private-caption' not in line and 'private-token' not in line for line in lines)
