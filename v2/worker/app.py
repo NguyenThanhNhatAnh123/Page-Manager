@@ -69,6 +69,7 @@ class Workspace:
         self.avatars=PageAvatars(self.manager)
         self.invalidate_avatar=registry.invalidate_avatar
         self.images=PageImageCache(image_workspace(self.owner,self.root),capacity=registry.image_slots)
+        self.report_slots=registry.report_slots
         self.lock=asyncio.Lock();self.sync_lock=asyncio.Lock()
 
 
@@ -82,6 +83,7 @@ class Registry:
         self.image_slots=asyncio.Semaphore(2)
         self.sync_slots=asyncio.Semaphore(2)
         self.video_uploads=VideoUploads()
+        self.report_slots=asyncio.Semaphore(3)
         self.last_tick=0.;self.closing=False;self.error=False;self.last_error_type=None;self.lease=None;self.next_auto_check=0.
     def get(self,owner):
         if owner not in self.workspaces:self.workspaces[owner]=Workspace(owner,self)
@@ -287,6 +289,13 @@ async def internal_error(_,error):return JSONResponse({'detail':'Chưa hoàn t�
 def ws(request):return request.state.workspace
 
 
+async def report(workspace,query,*args,**kwargs):
+    # Keep slow cross-library reports off the event loop and leave executor
+    # capacity for upload streams, authorization and scheduling.
+    async with workspace.report_slots:
+        return await asyncio.to_thread(query,*args,**kwargs)
+
+
 @app.get('/health')
 async def health():
     age=max(0,time.monotonic()-registry.last_tick)
@@ -337,7 +346,7 @@ async def delete_connection(request:Request,cid:int,body:Revision):
 @app.get('/api/pages')
 async def pages(request:Request,limit:int=Query(25,ge=1,le=100),offset:int=Query(0,ge=0),search:str=Query('',max_length=200),status:str='',connection_id:int|None=None,removed:bool=False,sort:str='views_desc',information_status:str=''):
     workspace=ws(request)
-    return ranked_pages(workspace,limit,offset,search,connection_id,removed,sort,status,information_status)
+    return await report(workspace,ranked_pages,workspace,limit,offset,search,connection_id,removed,sort,status,information_status)
 
 
 @app.get('/api/pages/{pid}')
@@ -378,7 +387,8 @@ async def edit_page(request:Request,pid:str,body:PageEdit):
 @app.get('/api/overview')
 async def overview(request:Request):
     workspace=ws(request)
-    return {**workspace.manager.overview(),'analytics':workspace.analytics.list(limit=5),'scheduler':workspace.scheduler.status(),'sync':await sync_status(workspace.owner)}
+    summary=await asyncio.to_thread(workspace.manager.overview)
+    return {**summary,'analytics':await report(workspace,workspace.analytics.list,limit=5),'scheduler':workspace.scheduler.status(),'sync':await sync_status(workspace.owner)}
 
 
 def _sync_status(owner):
@@ -391,7 +401,8 @@ async def sync_status(owner):return await asyncio.to_thread(_sync_status,owner)
 
 @app.get('/api/analytics')
 async def analytics(request:Request,limit:int=Query(25,ge=1,le=100),offset:int=Query(0,ge=0),search:str=Query('',max_length=200),sort:str='views_desc',band:str='all'):
-    return {**ws(request).analytics.list(limit,offset,search,sort,band),'sync':await sync_status(ws(request).owner)}
+    workspace=ws(request)
+    return {**await report(workspace,workspace.analytics.list,limit,offset,search,sort,band),'sync':await sync_status(workspace.owner)}
 
 
 def _request_manual_sync(owner):
@@ -432,7 +443,7 @@ async def config(request:Request):
 
 @app.get('/api/reels/assets')
 async def assets(request:Request,limit:int=Query(24,ge=1,le=100),offset:int=Query(0,ge=0),search:str=Query('',max_length=200)):
-    return ws(request).assets.page(limit,offset,search)
+    return await asyncio.to_thread(ws(request).assets.page,limit,offset,search)
 
 
 @app.post('/api/page-images',status_code=201)
@@ -455,7 +466,9 @@ async def upload(request:Request):
         if length<=0:raise ReelAssetError('Kích thước video không hợp lệ.')
         if length>MAX_VIDEO_BYTES:raise ReelAssetTooLarge('Video vượt quá giới hạn dung lượng được phép.')
     workspace=ws(request)
-    with registry.video_uploads.reserve(workspace.owner,length or MAX_VIDEO_BYTES):
+    async with registry.video_uploads.admit(workspace.owner,length or MAX_VIDEO_BYTES):
+        if maintenance():
+            raise AppError('Đang bảo trì kho video. Thử lại sau.','video_maintenance',503)
         # Only the quota check is serialized. Reservations include uploads whose
         # bodies are still arriving, including streams with no declared length.
         async with workspace.lock:
@@ -474,13 +487,13 @@ async def preview(request:Request,asset_id:str):
 
 @app.get('/api/reels/groups')
 async def reel_groups(request:Request,limit:int=Query(12,ge=1,le=100),offset:int=Query(0,ge=0),calendar:str='',status:str=Query('all',pattern='^(all|pending|completed|attention|cancelled)$'),search:str=Query('',max_length=200)):
-    return calendar_groups(ws(request),limit,offset,calendar,status,search)
+    return await report(ws(request),calendar_groups,ws(request),limit,offset,calendar,status,search)
 
 
 @app.get('/api/reels')
 async def reels(request:Request,limit:int=Query(25,ge=1,le=100),offset:int=Query(0,ge=0),search:str=Query('',max_length=200),status:str='all',calendar:str='',sort:str='recent',page_id:str|None=None,connection_id:int|None=None,date_from:str='',date_to:str=''):
     workspace=ws(request)
-    result=workspace.manager.store.reel_job_page(limit,offset,search,status,calendar=calendar,sort=sort,page_id=page_id,connection_id=connection_id,date_from=date_from,date_to=date_to)
+    result=await asyncio.to_thread(workspace.manager.store.reel_job_page,limit,offset,search,status,calendar=calendar,sort=sort,page_id=page_id,connection_id=connection_id,date_from=date_from,date_to=date_to)
     return {'jobs':[workspace.scheduler.public(row)|{'asset':workspace.assets.public(result['assets'][row['asset_id']]) if row['asset_id'] in result['assets'] else None} for row in result['rows']],**{key:result[key] for key in ('total','limit','offset')},'scheduler':workspace.scheduler.status()}
 
 

@@ -246,7 +246,7 @@ class Analytics:
             if bands[band]:where+=' AND ('+bands[band]+')'
             select="SELECT r.*,p.name AS page_name,s.views,s.comments,s.shares,s.views_observed_at,s.comments_observed_at,s.shares_observed_at,s.observed_at,s.status AS metric_status,'fb_reels_total_plays' AS view_metric"
             rows=[dict(row) for row in db.execute(cte+select+prefix+where+' ORDER BY '+orders[sort]+' LIMIT ? OFFSET ?',(*args,limit,offset))]
-            total=db.execute(cte+'SELECT COUNT(*)'+prefix+where,args).fetchone()[0]
+            total=bucket_counts[band or 'all']
             totals=dict(db.execute(cte+'''SELECT COUNT(*) AS tracked,COUNT(s.views) AS views_known,COUNT(s.comments) AS comments_known,
                 COUNT(s.shares) AS shares_known,SUM(s.views) AS views,SUM(s.comments) AS comments,SUM(s.shares) AS shares'''+prefix+' WHERE p.removed_at IS NULL').fetchone())
             discovery=[dict(row) for row in db.execute('SELECT * FROM reel_discovery')]

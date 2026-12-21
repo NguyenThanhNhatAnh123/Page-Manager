@@ -14,7 +14,7 @@ from .page_images import (ImageReference,PageImageEdit,ImagePin,ImageUpload,appl
 def install(app,workspace_for,create_reel,reel_action):
     from pydantic import BaseModel,ConfigDict,Field
     from page_manager.inputs import ConnectionInput,ConnectionUpdate,PageRefresh,PageEdit,PageEditSource
-    from .app import PageManage,ImmediateReel
+    from .app import PageManage,ImmediateReel,report
     from .amend import AmendReel
     class ConnectionRef(BaseModel):
         model_config=ConfigDict(extra='forbid')
@@ -141,25 +141,25 @@ def install(app,workspace_for,create_reel,reel_action):
             workspace=workspace_for(request);manager=workspace.manager;store=manager.store
             try:
                 parsed=props.model_validate(args) if isinstance(props,type) else None
-                if name=='via_status':data={'available':True,'stats':manager.overview()['stats'],'publication_policy':publication_policy()}
-                elif name=='pages_overview':data=manager.overview(timezone=zone)
-                elif name=='pages_connections':data=manager.connections(limit,offset,search,connected_only=args.get('connected_only',False))
-                elif name=='pages_list':data=manager.pages(limit=limit,offset=offset,search=search,timezone=zone,status=args.get('status',''),information_status=args.get('information_status',''),connection_id=args.get('connection_id'),connection_active_only=True)
+                if name=='via_status':data={'available':True,'stats':(await asyncio.to_thread(manager.overview))['stats'],'publication_policy':publication_policy()}
+                elif name=='pages_overview':data=await asyncio.to_thread(manager.overview,timezone=zone)
+                elif name=='pages_connections':data=await asyncio.to_thread(manager.connections,limit,offset,search,connected_only=args.get('connected_only',False))
+                elif name=='pages_list':data=await report(workspace,manager.pages,limit=limit,offset=offset,search=search,timezone=zone,status=args.get('status',''),information_status=args.get('information_status',''),connection_id=args.get('connection_id'),connection_active_only=True)
                 elif name=='pages_events':data={'items':store.events(limit,offset),'total':store.event_count()}
                 elif name=='pages_reels_config':
                     from page_manager.reel_assets import MAX_VIDEO_BYTES
                     data=workspace.scheduler.status()|{'max_video_bytes':MAX_VIDEO_BYTES,'max_parallel':workspace.scheduler.OWNER_SEND_LIMIT,'global_max_parallel':workspace.scheduler.capacity.limit,'default_timezone':'America/Los_Angeles','retention_days':workspace.assets.days,'protect_pending_jobs':True}
                 elif name=='pages_reels_assets':
-                    data=workspace.assets.page(limit,offset,search)
+                    data=await asyncio.to_thread(workspace.assets.page,limit,offset,search)
                 elif name=='pages_reels_list':
-                    page=store.reel_job_page(limit,offset,status=args.get('status') or 'all',page_id=args.get('page_id'),connection_id=args.get('connection_id'))
+                    page=await asyncio.to_thread(store.reel_job_page,limit,offset,status=args.get('status') or 'all',page_id=args.get('page_id'),connection_id=args.get('connection_id'))
                     data={'jobs':[workspace.scheduler.public(row) for row in page['rows']],'total':page['total']}
                 elif name=='via_operation_status':
                     from uuid import UUID
                     operation_id=str(UUID(args.get('operation_id','')))
                     row=store.reel_job_by_request(operation_id)
                     data={'operation_id':operation_id,'found':row is not None,'job':workspace.scheduler.public(row) if row else None}
-                elif name=='pages_analytics':data=workspace.analytics.list(limit,offset)
+                elif name=='pages_analytics':data=await report(workspace,workspace.analytics.list,limit,offset)
                 elif name in ('pages_reel_schedule','pages_reel_create'):data=await create_reel(request,TokenReelInput.model_validate(args))
                 elif name=='pages_get':data=manager.page(parsed.page_id,limit=parsed.limit,offset=parsed.offset)
                 elif name=='pages_edit_options':data=await manager.edit_options(parsed.page_id,PageEditSource.model_validate(parsed.model_dump(exclude={'page_id'})))
@@ -180,10 +180,11 @@ def install(app,workspace_for,create_reel,reel_action):
                 elif name=='pages_images_current':data=await current_page_images(workspace,parsed)
                 elif name=='pages_reels_upload_info':
                     from page_manager.reel_assets import MAX_VIDEO_BYTES
-                    from .video_uploads import MAX_PER_OWNER,IDLE_SECONDS
+                    from .video_uploads import MAX_PER_OWNER,MAX_TOTAL,IDLE_SECONDS,WAIT_SECONDS
                     data={'path':'/api/reels/assets','method':'POST','content_type':'application/octet-stream','filename_header':'X-Filename','authorization':'Bearer <same personal MCP token>','max_video_bytes':MAX_VIDEO_BYTES,
                           'max_parallel_uploads_per_account':MAX_PER_OWNER,'upload_idle_timeout_seconds':IDLE_SECONDS,
-                          'instructions':'Gửi byte video thật, không gửi đường dẫn hay JSON. Ưu tiên tải lần lượt; nếu nhận 429, chờ Retry-After. Nếu mất phản hồi, kiểm tra thư viện trước khi thử lại; tải video không tự tạo bài đăng.'}
+                          'max_parallel_uploads_global':MAX_TOTAL,'admission_wait_seconds':WAIT_SECONDS,
+                          'instructions':'Gửi byte video thật, không gửi đường dẫn hay JSON. Xếp hàng trên máy khách, tối đa 4 video cùng lúc mỗi tài khoản. Chỉ tự thử lại upload khi 429 video_upload_busy: chờ ít nhất Retry-After, lùi 5/10/20/40 giây kèm độ trễ ngẫu nhiên. Nếu mất phản hồi, kiểm tra thư viện trước khi thử lại; tải video không tự tạo bài đăng.'}
                 elif name=='pages_connection_create':
                     from .app import connection_create
                     data=await connection_create(request,parsed)

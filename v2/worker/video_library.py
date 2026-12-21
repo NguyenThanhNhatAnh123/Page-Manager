@@ -1,5 +1,6 @@
 """Private video storage and retention. Historical asset/job rows are never deleted."""
 import asyncio
+import anyio
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 import logging
@@ -57,9 +58,21 @@ def video_workspace(owner,fallback,*,create=True):
     return target
 
 
+async def _run_io(fn,*args):
+    # A cancelled stream must not close/unlink a file while the writer still
+    # owns it, or roll back a file whose metadata commit is in flight.
+    with anyio.CancelScope(shield=True):
+        task=asyncio.create_task(asyncio.to_thread(fn,*args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+
 class VideoLibrary(TokenReelAssets):
     def __init__(self,root,store):
-        super().__init__(root,store)
+        super().__init__(root,store,run_io=_run_io)
         self.days=retention_days()
 
     def expired(self,row,now=None):
