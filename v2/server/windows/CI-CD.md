@@ -53,7 +53,9 @@ CD không thay backup. Giữ backup dữ liệu/media cùng đúng khóa gốc b
 
 ## Tải video
 
-HTTP `POST /api/reels/assets` nhận byte video với personal MCP token hoặc phiên web. Mỗi tài khoản có tối đa hai lượt tải đồng thời và toàn worker có tối đa 20; vượt giới hạn trả 429 kèm `Retry-After: 5` ngay, không giữ request chờ trong hàng đợi. Video đang tải được tính vào quota; luồng không khai báo Content-Length dự trù tối đa 1 GiB. Không có dữ liệu mới trong 20 giây trả 408 `video_upload_timeout` và dọn tệp tạm. Client nên tải lần lượt; sau mất phản hồi kiểm tra thư viện trước khi thử lại. Upload không tự đăng Reel và dedup vẫn giữ ID cũ.
+HTTP `POST /api/reels/assets` nhận byte video với personal MCP token hoặc phiên web. Tối đa 4 lượt tải mỗi tài khoản, 20 toàn worker, độc lập với suất đăng Reel. Khi bận, tối đa 4 yêu cầu/tài khoản và 20 toàn worker chờ suất trong 1 giây, theo thứ tự đến giữa các tài khoản còn suất; không đọc trước nội dung. Hết thời gian hoặc đầy hàng trả 429 `video_upload_busy` kèm `Retry-After: 5`. Video đang tải được tính vào quota; luồng không khai báo Content-Length dự trù tối đa 1 GiB. Không có dữ liệu mới trong 20 giây trả 408 `video_upload_timeout` và dọn tệp tạm.
+
+Máy khách: đặt `PM_MCP_TOKEN` của một tài khoản trong môi trường, chạy `python scripts/upload_videos.py a.mp4 b.mp4` từ v2 để xếp hàng trên máy gửi tới eagleglobal2027.com. Kết quả theo thứ tự đầu vào. Chỉ thử lại 429 `video_upload_busy` tối đa 4 lần, chờ ít nhất Retry-After và lùi dần. Nếu mất phản hồi, kiểm tra thư viện trước khi thử lại. Upload không đăng Reel và video trùng còn hạn giữ ID cũ.
 
 Giới hạn 1 GiB là của ứng dụng; ingress còn chịu giới hạn dung lượng và timeout riêng của gói Cloudflare. Khi kiểm tra 502/524 cần ghi nhận thời điểm, tài khoản, dung lượng, CF-Ray và thử đường loopback so với public; một lần health thành công không chứng minh tất cả lượt upload thành công.
 

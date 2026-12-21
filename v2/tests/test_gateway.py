@@ -45,7 +45,7 @@ async def test_gateway_upload_backpressure_forwards_retry_after_and_remains_heal
     release=asyncio.Event()
     warmup=await client.post('/api/reels/assets',headers=headers,content=raw)
     assert warmup.status_code==201,warmup.text
-    # Find only the disposable account's private test directory. Seeing both
+    # Find only the disposable account's private test directory. Seeing four
     # partial files confirms the Rust stream reached the worker before probing.
     with psycopg.connect(os.environ['PM_TEST_DATABASE_URL'],prepare_threshold=None) as db:
         namespace=psycopg.sql.Identifier('w_'+user['id'].replace('-',''))
@@ -53,10 +53,10 @@ async def test_gateway_upload_backpressure_forwards_retry_after_and_remains_heal
     root=Path(stored[0]).parent
     async def slow():
         yield raw[:24];await release.wait();yield raw[24:]
-    tasks=[asyncio.create_task(client.post('/api/reels/assets',headers=headers,content=slow())) for _ in range(2)]
+    tasks=[asyncio.create_task(client.post('/api/reels/assets',headers=headers,content=slow())) for _ in range(4)]
     try:
         async def admitted():
-            while len(list(root.glob('.*.upload')))<2:await asyncio.sleep(.05)
+            while len(list(root.glob('.*.upload')))<4:await asyncio.sleep(.05)
         await asyncio.wait_for(admitted(),10)
         response=await asyncio.wait_for(client.post('/api/reels/assets',headers=headers,content=raw),5)
         assert response.status_code==429,response.text
@@ -67,7 +67,7 @@ async def test_gateway_upload_backpressure_forwards_retry_after_and_remains_heal
         results=await asyncio.gather(*tasks,return_exceptions=True)
         await client.aclose()
     assert all(isinstance(result,httpx.Response) and result.status_code==201 for result in results),results
-    assert results[0].json()['asset']['id']==results[1].json()['asset']['id']
+    assert {result.json()['asset']['id'] for result in results}=={warmup.json()['asset']['id']}
     assert not list(root.glob('.*.upload'))
 
 

@@ -51,8 +51,23 @@ def _validate_header(header,total):
         raise ReelAssetError('Tệp không thuộc định dạng video MP4/M4V/MOV được hỗ trợ.')
 
 
+async def _inline(fn,*args):
+    return fn(*args)
+
+
+def _write(handle,digest,chunk):
+    digest.update(chunk)
+    handle.write(chunk)
+
+
+def _sync(handle):
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 class ReelAssetStore:
-    def __init__(self,app_root,max_bytes=MAX_VIDEO_BYTES):
+    def __init__(self,app_root,max_bytes=MAX_VIDEO_BYTES,*,run_io=_inline):
+        self.run_io=run_io
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_VIDEO_BYTES:
             raise ValueError('Giới hạn video phải nằm trong khoảng 1 byte đến 1 GB.')
         self.app_root=Path(app_root).resolve()
@@ -98,10 +113,10 @@ class ReelAssetStore:
                     if content_length is not None and total+size>content_length:raise ReelAssetError('Kích thước tải lên không khớp thông tin đã khai báo.')
                     total+=size
                     if len(header)<HEADER_BYTES:header.extend(chunk[:HEADER_BYTES-len(header)])
-                    digest.update(chunk);handle.write(chunk)
+                    await self.run_io(_write,handle,digest,chunk)
                 if content_length is not None and total!=content_length:raise ReelAssetError('Video tải lên chưa đầy đủ.')
                 _validate_header(header,total)
-                handle.flush();os.fsync(handle.fileno())
+                await self.run_io(_sync,handle)
             self._root_ready(create=False)
             # Windows rename is atomic and refuses an existing destination.
             # On POSIX a new hardlink provides the same no-overwrite guarantee.
@@ -158,8 +173,8 @@ class ReelAssetStore:
 
 
 class TokenReelAssets:
-    def __init__(self,root,store,*,max_bytes=MAX_VIDEO_BYTES):
-        self.files=ReelAssetStore(root,max_bytes=max_bytes)
+    def __init__(self,root,store,*,max_bytes=MAX_VIDEO_BYTES,run_io=_inline):
+        self.files=ReelAssetStore(root,max_bytes=max_bytes,run_io=run_io)
         self.store=store
         # One manager-owned library serializes canonical asset selection and
         # metadata commit. Publication/job idempotency remains a separate rule.
@@ -184,7 +199,7 @@ class TokenReelAssets:
                 # Preserve the first valid asset's ID/name/date even when the
                 # same bytes arrive under another filename or extension. Old
                 # corrupt/missing history records are never changed or reused.
-                for previous in self.store.reel_assets_matching(row['sha256'],row['size']):
+                for previous in await self.files.run_io(self.store.reel_assets_matching,row['sha256'],row['size']):
                     if not self.dedup_candidate(previous):continue
                     if previous['sha256']!=row['sha256'] or previous['size']!=row['size']:
                         continue
@@ -193,9 +208,12 @@ class TokenReelAssets:
                     except (ValueError,OSError):
                         continue
                     return self.public(existing)
-                self.store.reel_asset_save(row)
-                committed=True
-                return self.public(self.store.reel_asset(row['id']))
+                def commit():
+                    nonlocal committed
+                    self.store.reel_asset_save(row)
+                    committed=True
+                    return self.public(self.store.reel_asset(row['id']))
+                return await self.files.run_io(commit)
         finally:
             # row was just created by our private file store, never a caller's
             # input pathname. A dedup hit/cancellation only removes this copy.

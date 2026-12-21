@@ -455,7 +455,10 @@ async def test_full_mcp_exposes_management_but_reader_cannot_write(runtime,monke
         rejected=await call('pages_connection_create',{'label':'Bad type','token_type':'page','token':secret})
         assert rejected['result']['isError'] is True and secret not in json.dumps(rejected)
         info=await call('pages_reels_upload_info',{},'read')
-        assert json.loads(info['result']['content'][0]['text'])['path']=='/api/reels/assets'
+        upload_info=json.loads(info['result']['content'][0]['text'])
+        assert upload_info['path']=='/api/reels/assets'
+        assert upload_info['max_parallel_uploads_per_account']==4
+        assert upload_info['max_parallel_uploads_global']==20
 
 
 def test_amend_only_before_any_meta_send_and_reject_stale_form(runtime):
