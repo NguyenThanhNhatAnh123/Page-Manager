@@ -146,10 +146,16 @@ def sweep_owner(db,namespace,root,days,*,now=None,dry_run=False):
     result=dict(deleted=0,bytes_deleted=0,protected=0,missing=0,errors=0,candidates=0)
     if not folder.exists():return result
     assert_directory(folder)
+    # History survives file deletion. Never spend seconds holding the same
+    # advisory lock as Reel checkpoints rechecking thousands of missing files.
+    # This snapshot may only SKIP work, never authorize a deletion. A file
+    # appearing after the scan can be considered on the next sweep.
+    with os.scandir(folder) as entries:
+        present={entry.name.casefold() for entry in entries}
     now=now or datetime.now(timezone.utc)
     schema=sql.Identifier(namespace)
     db.execute('SELECT pg_advisory_xact_lock(hashtext(%s))',(namespace,))
-    cursor=db.execute(sql.SQL('SELECT * FROM {}.reel_assets WHERE drive_file_id IS NULL').format(schema))
+    cursor=db.execute(sql.SQL('SELECT id,path,created_at FROM {}.reel_assets WHERE drive_file_id IS NULL').format(schema))
     columns=[col.name for col in cursor.description];rows=cursor.fetchall()
     protected={row[0] for row in db.execute(sql.SQL("SELECT DISTINCT asset_id FROM {}.reel_jobs WHERE status NOT IN ('completed','cancelled','failed')").format(schema)).fetchall()}
     for row in rows:
@@ -162,6 +168,9 @@ def sweep_owner(db,namespace,root,days,*,now=None,dry_run=False):
             from page_manager.reel_assets import ASSET_ID
             if (not ASSET_ID.fullmatch(row['id']) or path.parent!=folder or
                     path.name not in {row['id']+suffix for suffix in VIDEO_MIMES}):raise ValueError('Unsafe retained path')
+            if path.name.casefold() not in present:
+                result['missing']+=1
+                continue
             assert_directory(root);assert_directory(folder)
             try:info=path.lstat()
             except FileNotFoundError:result['missing']+=1;continue

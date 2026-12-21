@@ -121,6 +121,23 @@ def test_sweep_never_follows_external_paths_or_hardlinks(runtime,monkeypatch,tmp
     assert clean(ws)['errors']==1 and path.exists() and other.exists()
 
 
+def test_missing_history_skips_disk_probes_without_trusting_stale_listing(runtime,monkeypatch):
+    ws,job=fixture_job(runtime,monkeypatch)
+    ws.manager.store.reel_update(job['id'],status='cancelled')
+    age(ws,job['asset_id'],8)
+    path=Path(ws.manager.store.reel_asset(job['asset_id'])['path'])
+    path.unlink()
+    original=Path.lstat
+    def probe(target,*args,**kwargs):
+        assert target!=path,'Already removed files must not require individual probes'
+        return original(target,*args,**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path,'lstat',probe)
+        assert clean(ws)['missing']==1
+    path.write_bytes(b'restored fixture')
+    assert clean(ws,dry_run=True)['deleted']==1 and path.exists()
+
+
 def test_future_timestamps_and_drive_assets_are_not_deleted(runtime,monkeypatch):
     ws,job=fixture_job(runtime,monkeypatch)
     with ws.manager.store.connect() as db:db.execute("UPDATE reel_jobs SET status='cancelled' WHERE id=?",(job['id'],))
